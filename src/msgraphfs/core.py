@@ -9,7 +9,6 @@ import weakref
 from importlib.metadata import PackageNotFoundError, version
 from urllib.parse import quote, urlparse
 
-import httpx
 from authlib.integrations.httpx_client import AsyncOAuth2Client
 from fsspec.asyn import (
     AbstractAsyncStreamedFile,
@@ -21,9 +20,8 @@ from fsspec.asyn import (
     sync_wrapper,
 )
 from fsspec.utils import tokenize
-from httpx import HTTPStatusError, Response
-from httpx._types import URLTypes
 
+from ._httpx import HTTPStatusError, Response, URLTypes, httpx
 from .retry import (
     DEFAULT_MAX_RETRY_WAIT,
     DEFAULT_RETRIES,

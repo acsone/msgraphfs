@@ -20,8 +20,7 @@ import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 
-import httpx
-from httpx import HTTPStatusError, Response
+from ._httpx import HTTPStatusError, Response, httpx
 
 _logger = logging.getLogger(__name__)
 

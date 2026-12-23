@@ -6,11 +6,11 @@ import time
 from datetime import timezone
 from unittest.mock import AsyncMock, patch
 
-import httpx
 import pytest
 from fsspec.asyn import sync
 
 from msgraphfs import MSGDriveFS, MSGraphBufferedFile, core, retry
+from msgraphfs._httpx import httpx
 
 URL = "https://graph.microsoft.com/v1.0/drives/test-drive-id/items/item-id"
 UPLOAD_URL = "https://upload.example.com/session"
