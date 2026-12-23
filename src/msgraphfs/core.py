@@ -19,14 +19,25 @@ from fsspec.asyn import (
     sync_wrapper,
 )
 from fsspec.utils import tokenize
-from httpx import HTTPStatusError, Response
+from httpx import Response
 from httpx._types import URLTypes
+
+try:
+    import httpx2
+except ImportError:
+    httpx2 = httpx
+
+# authlib uses httpx2 instead of httpx when it's installed
+HTTPX_STATUS_ERRORS = (httpx.HTTPStatusError, httpx2.HTTPStatusError)
 
 HTTPX_RETRYABLE_ERRORS = (
     asyncio.TimeoutError,
     httpx.NetworkError,
     httpx.ProxyError,
     httpx.TimeoutException,
+    httpx2.NetworkError,
+    httpx2.ProxyError,
+    httpx2.TimeoutException,
 )
 
 HTTPX_RETRYABLE_HTTP_STATUS_CODES = (500, 502, 503, 504)
@@ -151,7 +162,7 @@ def wrap_http_not_found_exceptions(func):
     async def wrapper(*args, **kwargs):
         try:
             return await func(*args, **kwargs)
-        except HTTPStatusError as e:
+        except HTTPX_STATUS_ERRORS as e:
             if e.response.status_code == 404:
                 path = e.request.url.path
                 if "root:" in path:
@@ -178,7 +189,7 @@ async def _http_call_with_retry(func, *, args=(), kwargs=None, retries) -> Respo
             _logger.debug("Retryable error: %s", e)
             await asyncio.sleep(min(1.7**i * 0.1, 15))
             continue
-        except HTTPStatusError as e:
+        except HTTPX_STATUS_ERRORS as e:
             if e.response.status_code in HTTPX_RETRYABLE_HTTP_STATUS_CODES:
                 if i == retries - 1:
                     raise e
@@ -785,10 +796,10 @@ class AbstractMSGraphFS(AsyncFileSystem):
                 response = await self._msgraph_get(result["@odata.nextLink"])
                 result = response.json()
                 items.extend(result.get("value", []))
-        except HTTPStatusError as e:
+        except HTTPX_STATUS_ERRORS as e:
             if (
                 not e.response.status_code == 422
-                and "getChildrenOnNonFolder" not in e.response.content
+                and "getChildrenOnNonFolder" not in e.response.text
             ):
                 raise e
         if not items:
@@ -928,7 +939,7 @@ class AbstractMSGraphFS(AsyncFileSystem):
     async def _makedirs(self, path: str, exist_ok: bool = False):
         try:
             await self._mkdir(path, create_parents=True)
-        except HTTPStatusError as e:
+        except HTTPX_STATUS_ERRORS as e:
             if e.response.status_code == 409:
                 if not exist_ok:
                     raise FileExistsError(f"Directory already exists: {path}") from e
