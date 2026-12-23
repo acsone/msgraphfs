@@ -177,7 +177,6 @@ def wrap_http_not_found_exceptions(func):
 @wrap_http_not_found_exceptions
 async def _http_call_with_retry(func, *, args=(), kwargs=None, retries) -> Response:
     kwargs = kwargs or {}
-    retries = 1
     for i in range(retries):
         try:
             response = await func(*args, **kwargs)

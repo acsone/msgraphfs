@@ -65,3 +65,19 @@ def test_ls_forbidden(mock_fs, http):
     mock_fs.client.request.return_value = _response(http, 403)
     with pytest.raises(http.HTTPStatusError):
         mock_fs.ls("/dir")
+
+
+def test_retry_on_server_error(mock_fs, http):
+    mock_fs.client.request.side_effect = [
+        _response(http, 503),
+        _response(http, 200, {"id": "file-id"}),
+    ]
+    assert mock_fs.get_item_id("/file") == "file-id"
+
+
+def test_retry_on_network_error(mock_fs, http):
+    mock_fs.client.request.side_effect = [
+        http.ConnectError("connection failed"),
+        _response(http, 200, {"id": "file-id"}),
+    ]
+    assert mock_fs.get_item_id("/file") == "file-id"
