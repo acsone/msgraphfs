@@ -29,6 +29,7 @@ test = [
     "coverage[toml]",
     "keyring",
     "requests",
+    "httpx2; python_version >= '3.11'",
 ]
 release = [
     "towncrier",
