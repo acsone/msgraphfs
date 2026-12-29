@@ -72,6 +72,23 @@ def parse_range_header(range_header):
         raise ValueError("Invalid Range header format")
 
 
+_FRACTION_OF_SECOND_RE = re.compile(r"\.(\d+)")
+
+
+def parse_graph_datetime(value: str) -> datetime.datetime:
+    """Parse a date and time returned by Microsoft Graph.
+
+    Microsoft Graph returns UTC dates with a "Z" suffix and a fraction
+    of second of variable length (e.g. "2024-01-01T10:00:00.1234567Z"),
+    which ``datetime.fromisoformat`` only accepts since Python 3.11.
+    """
+    value = value.replace("Z", "+00:00")
+    value = _FRACTION_OF_SECOND_RE.sub(
+        lambda match: "." + match.group(1)[:6].ljust(6, "0"), value, count=1
+    )
+    return datetime.datetime.fromisoformat(value)
+
+
 def split_parent_child(path: str) -> tuple[str, str]:
     """Split a path into its parent path and its final component.
 
@@ -383,15 +400,11 @@ class AbstractMSGraphFS(AsyncFileSystem):
             "size": drive_item_info.get("size", 0),
             "type": _type,
             "item_info": drive_item_info,
-            "time": datetime.datetime.fromisoformat(
-                drive_item_info.get("createdDateTime", "1970-01-01T00:00:00Z").replace(
-                    "Z", "+00:00"
-                )
+            "time": parse_graph_datetime(
+                drive_item_info.get("createdDateTime", "1970-01-01T00:00:00Z")
             ),
-            "mtime": datetime.datetime.fromisoformat(
-                drive_item_info.get(
-                    "lastModifiedDateTime", "1970-01-01T00:00:00Z"
-                ).replace("Z", "+00:00")
+            "mtime": parse_graph_datetime(
+                drive_item_info.get("lastModifiedDateTime", "1970-01-01T00:00:00Z")
             ),
             "id": drive_item_info.get("id"),
         }
@@ -2014,7 +2027,7 @@ class AsyncStreamedFileMixin:
             },
         )
         json = response.json()
-        expiration_dt = datetime.datetime.fromisoformat(json["expirationDateTime"])
+        expiration_dt = parse_graph_datetime(json["expirationDateTime"])
         return json["uploadUrl"], expiration_dt
 
     @property
@@ -2022,7 +2035,7 @@ class AsyncStreamedFileMixin:
         """Check if the current upload session is expired."""
         if not self._upload_expiration_dt:
             return True
-        now = datetime.datetime.now(datetime.UTC)
+        now = datetime.datetime.now(datetime.timezone.utc)
         return now > self._upload_expiration_dt
 
     def _reset_session_info(self):
@@ -2149,7 +2162,7 @@ class AsyncStreamedFileMixin:
                 break
 
             response = await self._upload_fragment(chunk_to_write)
-            self._upload_expiration_dt = datetime.datetime.fromisoformat(
+            self._upload_expiration_dt = parse_graph_datetime(
                 response.json()["expirationDateTime"]
             )
             self._chunk_start_pos += chunk_size

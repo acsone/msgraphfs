@@ -3,6 +3,7 @@
 import datetime
 import email.utils
 import time
+from datetime import timezone
 from unittest.mock import AsyncMock, patch
 
 import httpx
@@ -462,3 +463,25 @@ def test_copy_not_retried_on_timeout(fs):
         with pytest.raises(httpx.ReadTimeout):
             sync(fs.loop, fs._cp_file, "/a.txt", "/b.txt")
     assert fs.client.request.call_count == 1
+
+
+@pytest.mark.parametrize(
+    "value, expected",
+    [
+        ("2030-01-01T00:00:00Z", datetime.datetime(2030, 1, 1, tzinfo=timezone.utc)),
+        (
+            "2030-01-01T00:00:00.123Z",
+            datetime.datetime(2030, 1, 1, 0, 0, 0, 123000, tzinfo=timezone.utc),
+        ),
+        (
+            "2030-01-01T00:00:00.1234567Z",
+            datetime.datetime(2030, 1, 1, 0, 0, 0, 123456, tzinfo=timezone.utc),
+        ),
+        (
+            "2030-01-01T00:00:00.5+00:00",
+            datetime.datetime(2030, 1, 1, 0, 0, 0, 500000, tzinfo=timezone.utc),
+        ),
+    ],
+)
+def test_parse_graph_datetime(value, expected):
+    assert core.parse_graph_datetime(value) == expected
