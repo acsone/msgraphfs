@@ -6,7 +6,7 @@ import os
 import re
 import threading
 import weakref
-from urllib.parse import urlparse
+from urllib.parse import quote, urlparse
 
 import httpx
 from authlib.integrations.httpx_client import AsyncOAuth2Client
@@ -94,7 +94,11 @@ def parse_msgraph_url(url_path):  # noqa: C901
 
     # Handle URL format
     if "://" in url_path:
-        parsed = urlparse(url_path)
+        # "#" and "?" belong to the item name here, they do not start a URL part
+        parsed = urlparse(url_path, allow_fragments=False)
+        if parsed.scheme and url_path.lower().startswith(parsed.scheme + "://"):
+            item_path = url_path.partition("://")[2][len(parsed.netloc) :]
+            parsed = parsed._replace(path=item_path, query="")
         protocol = parsed.scheme.lower()
         path_parts = parsed.path.strip("/").split("/") if parsed.path.strip("/") else []
 
@@ -353,6 +357,7 @@ class AbstractMSGraphFS(AsyncFileSystem):
         if not parent_path:
             return "/"
         # remove all the part before the "root:"
+        # (Graph returns this path as is, without percent encoding)
         parent_path = parent_path.split("root:")[1]
         if parent_path and not parent_path.startswith("/"):
             parent_path = "/" + parent_path
@@ -1089,7 +1094,7 @@ class AbstractMSGraphFS(AsyncFileSystem):
         else:
             parent_path, file_name = split_parent_child(path)
             parent_id = await self._get_item_id(parent_path, throw_on_missing=True)
-            item_id = f"{parent_id}:/{file_name}:"
+            item_id = f"{parent_id}:/{quote(file_name)}:"
             url = await self._path_to_url_async(path, item_id=item_id, action="content")
             headers = {"Content-Type": self._guess_type(path)}
             await self._msgraph_put(url, content=b"", headers=headers)
@@ -1731,7 +1736,7 @@ class MSGDriveFS(AbstractMSGraphFS):
         if path and not path.startswith("/"):
             path = "/" + path
         if path:
-            path = f":{path}:"
+            path = f":{quote(path)}:"
         if item_id:
             return f"{self.drive_url}/items/{item_id}{action}"
 
@@ -1922,7 +1927,7 @@ class AsyncStreamedFileMixin:
         if not item_id:
             parent_path, file_name = split_parent_child(self.path)
             parent_id = await self.fs._get_item_id(parent_path)
-            item_id = f"{parent_id}:/{file_name}:"
+            item_id = f"{parent_id}:/{quote(file_name)}:"
         url = self.fs._path_to_url(
             self.path, item_id=item_id, action="createUploadSession"
         )
@@ -1962,7 +1967,7 @@ class AsyncStreamedFileMixin:
         if not item_id:
             parent_path, file_name = split_parent_child(self.path)
             parent_id = await self.fs._get_item_id(parent_path, throw_on_missing=True)
-            item_id = f"{parent_id}:/{file_name}:"
+            item_id = f"{parent_id}:/{quote(file_name)}:"
         url = self.fs._path_to_url(self.path, item_id=item_id, action="content")
         await self.fs._msgraph_put(url, content=data, headers=headers)
         self.fs.invalidate_cache(self.path)

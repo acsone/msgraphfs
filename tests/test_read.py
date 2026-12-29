@@ -617,3 +617,33 @@ def test_info_with_expand(sample_fs):
     fs = sample_fs
     info = fs.info("/csv", expand="thumbnails")
     assert "thumbnails" in info["item_info"]
+
+
+def test_read_name_needing_encoding(temp_encoded_fs, name_clash):
+    # regression test: a name with "#" or percent codes used to be sent
+    # unencoded in the Graph URL and the read went to another item
+    fs = temp_encoded_fs
+    victim, decoy = name_clash
+    fs.pipe_file(f"/{victim}", b"victim")
+    fs.pipe_file(f"/{decoy}", b"decoy")
+
+    assert fs.cat_file(f"/{decoy}") == b"decoy"
+    with fs.open(f"/{decoy}", "rb") as f:
+        assert f.read() == b"decoy"
+    assert fs.info(f"/{decoy}")["size"] == len(b"decoy")
+    assert fs.cat_file(f"/{victim}") == b"victim"
+
+
+def test_ls_names_needing_encoding_round_trip(temp_encoded_fs):
+    # the names returned by ls are built from the percent-encoded parent path
+    # sent back by Graph: they must be usable as is for the next calls
+    fs = temp_encoded_fs
+    names = ["a#b.txt", "100%.txt", "x%2Fy.txt", "\u00e9 \u00e8.txt"]
+    for name in names:
+        fs.pipe_file(f"/{name}", name.encode())
+
+    listed = fs.ls("/", detail=False)
+    assert sorted(listed) == sorted(f"/{name}" for name in names)
+    for path in listed:
+        assert fs.info(path)["type"] == "file"
+        assert fs.cat_file(path) == path[1:].encode()
