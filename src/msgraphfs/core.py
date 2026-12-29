@@ -1129,7 +1129,7 @@ class AbstractMSGraphFS(AsyncFileSystem):
         # if the file exists, update the last modified date time
         # otherwise, create an empty file"""
         item_id = item_id or await self._get_item_id(path)
-        if item_id and not truncate:
+        if item_id:
             if truncate:
                 url = await self._path_to_url_async(
                     path, item_id=item_id, action="content"
@@ -1140,10 +1140,13 @@ class AbstractMSGraphFS(AsyncFileSystem):
                     headers={"Content-Type": "application/octet-stream"},
                 )
             else:
+                # lastModifiedDateTime of the item is read-only: the client
+                # side modification time is set through the fileSystemInfo facet
+                now = datetime.datetime.now(datetime.timezone.utc).isoformat()
                 url = await self._path_to_url_async(path, item_id=item_id)
                 await self._msgraph_patch(
                     url,
-                    json={"lastModifiedDateTime": datetime.now().isoformat()},
+                    json={"fileSystemInfo": {"lastModifiedDateTime": now}},
                     idempotent=True,
                 )
         else:

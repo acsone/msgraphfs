@@ -1,5 +1,7 @@
+import asyncio
 import datetime
 import io
+import time
 import uuid
 from array import array
 
@@ -21,6 +23,61 @@ async def test_async_touch(temp_afs):
     assert not await fs._exists("/newfile")
     await fs._touch("/newfile")
     assert await fs._exists("/newfile")
+
+
+def test_touch_existing_truncate(temp_fs):
+    fs = temp_fs
+    fs.pipe("/file", b"some content")
+    fs.touch("/file", truncate=True)
+    assert fs.cat("/file") == b""
+    assert fs.info("/file")["size"] == 0
+
+
+@pytest.mark.asyncio(loop_scope="function")
+async def test_async_touch_existing_truncate(temp_afs):
+    fs = temp_afs
+    await fs._pipe("/file", b"some content")
+    await fs._touch("/file", truncate=True)
+    assert await fs._cat("/file") == b""
+    assert (await fs._info("/file"))["size"] == 0
+
+
+def test_touch_existing_no_truncate(temp_fs):
+    fs = temp_fs
+    fs.pipe("/file", b"some content")
+    mtime = fs.info("/file")["mtime"]
+    # the modification time has a precision of one second
+    time.sleep(2)
+    fs.touch("/file", truncate=False)
+    assert fs.cat("/file") == b"some content"
+    assert fs.info("/file")["mtime"] > mtime
+
+
+@pytest.mark.asyncio(loop_scope="function")
+async def test_async_touch_existing_no_truncate(temp_afs):
+    fs = temp_afs
+    await fs._pipe("/file", b"some content")
+    mtime = (await fs._info("/file"))["mtime"]
+    # the modification time has a precision of one second
+    await asyncio.sleep(2)
+    await fs._touch("/file", truncate=False)
+    assert await fs._cat("/file") == b"some content"
+    assert (await fs._info("/file"))["mtime"] > mtime
+
+
+def test_touch_new_no_truncate(temp_fs):
+    fs = temp_fs
+    assert not fs.exists("/newfile")
+    fs.touch("/newfile", truncate=False)
+    assert fs.cat("/newfile") == b""
+
+
+@pytest.mark.asyncio(loop_scope="function")
+async def test_async_touch_new_no_truncate(temp_afs):
+    fs = temp_afs
+    assert not await fs._exists("/newfile")
+    await fs._touch("/newfile", truncate=False)
+    assert await fs._cat("/newfile") == b""
 
 
 def test_touch_top_level_path_without_slash(fs):
