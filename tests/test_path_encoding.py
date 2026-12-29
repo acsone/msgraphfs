@@ -79,16 +79,17 @@ def test_ls_name_round_trip():
             "id": "1",
             "name": "a#b.txt",
             "file": {},
-            "parentReference": {"path": "/drives/D/root:/My%20Dir%231"},
+            # Graph sends this path as is, without percent encoding
+            "parentReference": {"path": "/drives/D/root:/My Dir%20#1"},
         }
         return httpx.Response(200, json={"value": [item], **item})
 
     fs = make_fs(handler)
-    (name,) = fs.ls("/My Dir#1", detail=False)
-    assert name == "/My Dir#1/a#b.txt"
+    (name,) = fs.ls("/My Dir%20#1", detail=False)
+    assert name == "/My Dir%20#1/a#b.txt"
     fs.info(name)
-    assert seen[0] == "/v1.0/drives/D/root:/My%20Dir%231:/children"
-    assert seen[-1] == "/v1.0/drives/D/root:/My%20Dir%231/a%23b.txt:"
+    assert seen[0] == "/v1.0/drives/D/root:/My%20Dir%2520%231:/children"
+    assert seen[-1] == "/v1.0/drives/D/root:/My%20Dir%2520%231/a%23b.txt:"
 
 
 @pytest.mark.parametrize("scheme", ["msgd://S/", "sharepoint://S/", "onedrive://"])

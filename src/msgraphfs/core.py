@@ -6,7 +6,7 @@ import os
 import re
 import threading
 import weakref
-from urllib.parse import quote, unquote, urlparse
+from urllib.parse import quote, urlparse
 
 import httpx
 from authlib.integrations.httpx_client import AsyncOAuth2Client
@@ -357,8 +357,8 @@ class AbstractMSGraphFS(AsyncFileSystem):
         if not parent_path:
             return "/"
         # remove all the part before the "root:"
-        # (the path of an itemReference is percent-encoded, the name is not)
-        parent_path = unquote(parent_path.split("root:")[1])
+        # (Graph returns this path as is, without percent encoding)
+        parent_path = parent_path.split("root:")[1]
         if parent_path and not parent_path.startswith("/"):
             parent_path = "/" + parent_path
         return parent_path + "/" + drive_item_info["name"]

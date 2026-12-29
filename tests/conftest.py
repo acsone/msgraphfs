@@ -633,6 +633,35 @@ async def temp_afs(function_afs):
         yield MsGraphTempFS(path=temp_dir_name, asynchronous=True, fs=afs)
 
 
+# (victim, decoy) pairs: sent without percent encoding in the Graph URL, the
+# decoy name points to the victim ("#" starts a URL fragment that the HTTP
+# client drops, percent codes are decoded by Graph).
+NAME_CLASH_CASES = {
+    "hash": ("board.xlsx", "board.xlsx#guest.txt"),
+    "percent-dot": ("report.txt", "report%2Etxt"),
+    "percent-space": ("my file.txt", "my%20file.txt"),
+}
+
+
+@pytest.fixture(
+    params=list(NAME_CLASH_CASES.values()), ids=list(NAME_CLASH_CASES.keys())
+)
+def name_clash(request):
+    """A (victim, decoy) pair of item names that must not be confused."""
+    return request.param
+
+
+@pytest.fixture(scope="function")
+def temp_encoded_fs(fs):
+    """A temporary empty filesystem whose root folder name needs percent
+    encoding in the Graph URL (space, "#", "%" and non-ASCII characters).
+    """
+    with _temp_dir(fs) as temp_dir_name:
+        root = f"{temp_dir_name}/Dir #1 %20 \u00e9"
+        fs.makedirs(root)
+        yield MsGraphTempFS(path=root, fs=fs)
+
+
 @pytest.fixture(scope="function")
 def temp_nested_fs(fs, test_text_files):
     """A temporary empty filesystem with nested directories.

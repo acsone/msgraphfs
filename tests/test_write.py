@@ -834,3 +834,72 @@ async def test_async_set_properties(temp_afs):
     await fs._set_properties(path, properties)
     item = await fs._info(path)
     assert "My other Description" in item["item_info"].get("description")
+
+
+def test_write_name_needing_encoding(temp_encoded_fs, name_clash):
+    # regression test: a name with "#" or percent codes used to be sent
+    # unencoded in the Graph URL and the write went to another item
+    fs = temp_encoded_fs
+    victim, decoy = name_clash
+    with fs.open(f"/{victim}", "wb") as f:
+        f.write(b"victim")
+    # create, then overwrite the decoy (both upload paths)
+    for data in (b"decoy", b"decoy v2"):
+        with fs.open(f"/{decoy}", "wb") as f:
+            f.write(data)
+    fs.touch(f"/{decoy}.touched")
+
+    assert sorted(fs.ls("/", detail=False)) == sorted(
+        [f"/{victim}", f"/{decoy}", f"/{decoy}.touched"]
+    )
+    assert fs.cat_file(f"/{decoy}") == b"decoy v2"
+    assert fs.cat_file(f"/{victim}") == b"victim"
+
+
+def test_rm_name_needing_encoding(temp_encoded_fs, name_clash):
+    # regression test: removing the decoy used to remove the victim
+    fs = temp_encoded_fs
+    victim, decoy = name_clash
+    fs.pipe_file(f"/{victim}", b"victim")
+    fs.pipe_file(f"/{decoy}", b"decoy")
+
+    fs.rm(f"/{decoy}")
+
+    assert not fs.exists(f"/{decoy}")
+    assert fs.cat_file(f"/{victim}") == b"victim"
+
+
+def test_rmdir_name_needing_encoding(temp_encoded_fs):
+    # regression test: removing the empty folder "Reports#old" used to
+    # remove the folder "Reports" with all its files
+    fs = temp_encoded_fs
+    fs.makedirs("/Reports")
+    fs.pipe_file("/Reports/data.txt", b"keep me")
+    fs.makedirs("/Reports#old")
+
+    fs.rmdir("/Reports#old")
+
+    assert not fs.exists("/Reports#old")
+    assert fs.cat_file("/Reports/data.txt") == b"keep me"
+
+
+def test_copy_move_name_needing_encoding(temp_encoded_fs, name_clash):
+    # regression test: copy and move used to act on the victim
+    fs = temp_encoded_fs
+    victim, decoy = name_clash
+    fs.pipe_file(f"/{victim}", b"victim")
+    fs.pipe_file(f"/{decoy}", b"decoy")
+
+    fs.copy(f"/{decoy}", "/copied.txt")
+    fs.mv(f"/{decoy}", "/moved.txt")
+    assert fs.cat_file("/copied.txt") == b"decoy"
+    assert fs.cat_file("/moved.txt") == b"decoy"
+    assert not fs.exists(f"/{decoy}")
+    assert fs.cat_file(f"/{victim}") == b"victim"
+
+    # the target name must be encoded as well
+    fs.mv("/moved.txt", f"/{decoy}")
+    fs.copy(f"/{decoy}", f"/{decoy}.copy")
+    assert fs.cat_file(f"/{decoy}") == b"decoy"
+    assert fs.cat_file(f"/{decoy}.copy") == b"decoy"
+    assert fs.cat_file(f"/{victim}") == b"victim"
