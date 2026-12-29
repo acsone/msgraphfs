@@ -6,6 +6,7 @@ import os
 import re
 import threading
 import weakref
+from importlib.metadata import PackageNotFoundError, version
 from urllib.parse import quote, urlparse
 
 import httpx
@@ -22,14 +23,21 @@ from fsspec.utils import tokenize
 from httpx import HTTPStatusError, Response
 from httpx._types import URLTypes
 
-HTTPX_RETRYABLE_ERRORS = (
-    asyncio.TimeoutError,
-    httpx.NetworkError,
-    httpx.ProxyError,
-    httpx.TimeoutException,
+from .retry import (
+    DEFAULT_MAX_RETRY_WAIT,
+    DEFAULT_RETRIES,
+    RetryPolicy,
+    is_uncertain_failure,
 )
 
-HTTPX_RETRYABLE_HTTP_STATUS_CODES = (500, 502, 503, 504)
+try:
+    __version__ = version("msgraphfs")
+except PackageNotFoundError:  # pragma: no cover
+    __version__ = "0.0.0"
+
+# Decorated traffic is prioritized by SharePoint Online
+# see https://learn.microsoft.com/en-us/sharepoint/dev/general-development/how-to-avoid-getting-throttled-or-blocked-in-sharepoint-online
+DEFAULT_USER_AGENT = f"ISV|ACSONE|msgraphfs/{__version__}"
 
 
 _logger = logging.getLogger(__name__)
@@ -167,35 +175,6 @@ def wrap_http_not_found_exceptions(func):
     return wrapper
 
 
-@wrap_http_not_found_exceptions
-async def _http_call_with_retry(func, *, args=(), kwargs=None, retries) -> Response:
-    kwargs = kwargs or {}
-    retries = 1
-    for i in range(retries):
-        try:
-            response = await func(*args, **kwargs)
-            response.raise_for_status()
-            return response
-        except HTTPX_RETRYABLE_ERRORS as e:
-            if i == retries - 1:
-                raise e
-            _logger.debug("Retryable error: %s", e)
-            await asyncio.sleep(min(1.7**i * 0.1, 15))
-            continue
-        except HTTPStatusError as e:
-            if e.response.status_code in HTTPX_RETRYABLE_HTTP_STATUS_CODES:
-                if i == retries - 1:
-                    raise e
-                _logger.debug("Retryable HTTP status code: %s", e.response.status_code)
-                await asyncio.sleep(min(1.7**i * 0.1, 15))
-                continue
-            if e.response.status_code != 404:
-                _logger.error(
-                    "HTTP error %s: %s", e.response.status_code, e.response.content
-                )
-            raise e
-
-
 class AbstractMSGraphFS(AsyncFileSystem):
     """A filesystem that represents microsoft files exposed through the microsoft graph
     API.
@@ -203,9 +182,18 @@ class AbstractMSGraphFS(AsyncFileSystem):
     parameters:
     oauth2_client_params (dict): Parameters for the OAuth2 client to use for
         authentication. see https://docs.authlib.org/en/latest/client/api.html#authlib.integrations.httpx_client.AsyncOAuth2Client
+    retries (int): Maximum number of attempts for a request (default 5).
+    max_retry_wait (float): Maximum delay in seconds to wait before retrying a
+        throttled request (default 60). If Microsoft Graph asks to wait longer,
+        the error is raised immediately.
+    user_agent (str): User-Agent sent to Microsoft Graph. Defaults to
+        ``ISV|ACSONE|msgraphfs/<version>``. SharePoint prioritizes requests
+        decorated with ``ISV|CompanyName|AppName/Version`` or
+        ``NONISV|CompanyName|AppName/Version``.
     """
 
-    retries = 5
+    retries = DEFAULT_RETRIES
+    max_retry_wait = DEFAULT_MAX_RETRY_WAIT
     blocksize = 10 * 1024 * 1024  # 10 MB
 
     def __init__(
@@ -232,6 +220,9 @@ class AbstractMSGraphFS(AsyncFileSystem):
         self._client_lock = threading.Lock() if not asynchronous else None
         self._client_pid = None  # Track which process created the client
         self.use_recycle_bin = kwargs.get("use_recycle_bin", False)
+        self.retries = max(int(kwargs.get("retries", self.retries)), 1)
+        self.max_retry_wait = float(kwargs.get("max_retry_wait", self.max_retry_wait))
+        self.user_agent = kwargs.get("user_agent")
 
     @property
     def client(self) -> AsyncOAuth2Client:
@@ -266,14 +257,27 @@ class AbstractMSGraphFS(AsyncFileSystem):
                 pass
 
         # Create new client
-        self._client = AsyncOAuth2Client(
-            **self._oauth2_client_params,
-            follow_redirects=True,
-        )
+        params = dict(self._oauth2_client_params)
+        params["headers"] = self._build_headers(params.get("headers"))
+        self._client = AsyncOAuth2Client(**params, follow_redirects=True)
 
         # Register cleanup for non-async mode
         if not self.asynchronous:
             weakref.finalize(self, self.close_http_session, self._client, self.loop)
+
+    def _build_headers(self, headers: dict | None = None) -> dict:
+        """Add the User-Agent to the given headers.
+
+        An explicit ``user_agent`` takes precedence over a User-Agent
+        given in the headers of ``oauth2_client_params``, which takes
+        precedence over the default one.
+        """
+        headers = dict(headers or {})
+        has_user_agent = any(k.lower() == "user-agent" for k in headers)
+        if self.user_agent or not has_user_agent:
+            headers = {k: v for k, v in headers.items() if k.lower() != "user-agent"}
+            headers["User-Agent"] = self.user_agent or DEFAULT_USER_AGENT
+        return headers
 
     def __del__(self):
         """Destructor to ensure HTTP client is properly closed."""
@@ -566,18 +570,62 @@ class AbstractMSGraphFS(AsyncFileSystem):
     # Helper methods to call the Microsoft Graph API
     ################################################
     async def _call_msgraph(
-        self, http_method: str, url: URLTypes, *args, **kwargs
+        self,
+        http_method: str,
+        url: URLTypes,
+        *args,
+        idempotent: bool | None = None,
+        **kwargs,
     ) -> Response:
-        """Call the Microsoft Graph API."""
+        """Call the Microsoft Graph API.
+
+        Throttled requests (429, 503) are always retried after the delay
+        given by the Retry-After header. Network errors raised before
+        the request is sent are always retried. Other transient errors
+        (timeouts, 500, 502, 504) are retried only for idempotent
+        requests, since the server may have processed the request. By
+        default, the idempotency is derived from the HTTP method; pass
+        ``idempotent`` to override it.
+        """
         # Ensure token is available before making requests
         if self.client.token is None:
             await self.client.fetch_token()
 
-        return await _http_call_with_retry(
-            self.client.request,
-            args=(http_method, url, *args),
-            kwargs=kwargs,
+        return await self._http_call_with_retry(
+            http_method, url, *args, idempotent=idempotent, **kwargs
+        )
+
+    @property
+    def _throttling_key(self) -> str:
+        """Key identifying the application and the tenant for the throttling limits.
+
+        The token endpoint contains the tenant.
+        """
+        params = self._oauth2_client_params
+        return f"{params.get('client_id')}|{params.get('token_endpoint')}"
+
+    @property
+    def retry_policy(self) -> RetryPolicy:
+        """The retry policy of the requests sent to Microsoft Graph."""
+        return RetryPolicy(
             retries=self.retries,
+            max_retry_wait=self.max_retry_wait,
+            throttling_key=self._throttling_key,
+        )
+
+    @wrap_http_not_found_exceptions
+    async def _http_call_with_retry(
+        self,
+        http_method: str,
+        url: URLTypes,
+        *args,
+        idempotent: bool | None = None,
+        **kwargs,
+    ) -> Response:
+        return await self.retry_policy.send(
+            lambda: self.client.request(http_method, url, *args, **kwargs),
+            http_method,
+            idempotent=idempotent,
         )
 
     call_msgraph = sync_wrapper(_call_msgraph)
@@ -625,7 +673,10 @@ class AbstractMSGraphFS(AsyncFileSystem):
         The ID of the resource that was copied. "percent_complete": The
         percentage of the copy operation that has completed.
         """
-        response = await httpx.AsyncClient().get(url)
+
+        # The monitor URL is pre-authenticated: no OAuth2 token is needed
+        async with httpx.AsyncClient(headers=self._build_headers()) as client:
+            response = await client.get(url)
         value = response.json()
         return {
             "status": value.get("status"),
@@ -990,7 +1041,9 @@ class AbstractMSGraphFS(AsyncFileSystem):
         if name:
             json["name"] = name
 
-        await self._msgraph_patch(url, json=json)
+        # the item is addressed by its id and gets absolute values: replaying
+        # the request gives the same result
+        await self._msgraph_patch(url, json=json, idempotent=True)
         self.invalidate_cache(path1)
 
     mv = sync_wrapper(_mv)
@@ -1089,7 +1142,9 @@ class AbstractMSGraphFS(AsyncFileSystem):
             else:
                 url = await self._path_to_url_async(path, item_id=item_id)
                 await self._msgraph_patch(
-                    url, json={"lastModifiedDateTime": datetime.now().isoformat()}
+                    url,
+                    json={"lastModifiedDateTime": datetime.now().isoformat()},
+                    idempotent=True,
                 )
         else:
             parent_path, file_name = split_parent_child(path)
@@ -1151,7 +1206,8 @@ class AbstractMSGraphFS(AsyncFileSystem):
         if not await self._isfile(path):
             raise FileNotFoundError(f"File not found: {path}")
         url = await self._path_to_url_async(path, item_id=item_id, action="preview")
-        response = await self._msgraph_post(url)
+        # only returns a preview URL: no side effect
+        response = await self._msgraph_post(url, idempotent=True)
         return response.json().get("getUrl", [])
 
     preview = sync_wrapper(_preview)
@@ -1262,7 +1318,8 @@ class AbstractMSGraphFS(AsyncFileSystem):
         site_id = sharepoint_ids.get("siteId")
         list_id = sharepoint_ids.get("listId")
         url = f"https://graph.microsoft.com/v1.0/sites/{site_id}/lists/{list_id}/items/{sharepoint_item_id}/fields"
-        await self._msgraph_patch(url, json=properties)
+        # absolute values: replaying the request gives the same result
+        await self._msgraph_patch(url, json=properties, idempotent=True)
         self.invalidate_cache(path)
 
     set_properties = sync_wrapper(_set_properties)
@@ -1392,6 +1449,17 @@ class MSGDriveFS(AbstractMSGraphFS):
         Parameters for the OAuth2 client. If not provided, will be built from client_id, tenant_id, client_secret.
     use_recycle_bin : bool, optional
         If True, deleted files are moved to recycle bin. Default is False.
+    retries : int, optional
+        Maximum number of attempts for a request. Default is 5.
+    max_retry_wait : float, optional
+        Maximum delay in seconds to wait before retrying a throttled request.
+        If Microsoft Graph asks to wait longer, the error is raised
+        immediately. Default is 60.
+    user_agent : str, optional
+        User-Agent sent to Microsoft Graph. Default is
+        ``ISV|ACSONE|msgraphfs/<version>``. SharePoint prioritizes requests
+        decorated with ``ISV|CompanyName|AppName/Version`` (software vendor)
+        or ``NONISV|CompanyName|AppName/Version`` (internal application).
     **kwargs : dict
         Additional arguments passed to the parent class.
     """
@@ -1931,8 +1999,11 @@ class AsyncStreamedFileMixin:
         url = self.fs._path_to_url(
             self.path, item_id=item_id, action="createUploadSession"
         )
+        # replaying the request at worst creates an unused upload session, which
+        # expires
         response = await self.fs._msgraph_post(
             url,
+            idempotent=True,
             json={
                 "@microsoft.graph.conflictBehavior": "replace",
                 # We don't know the size of the file. Explicit commit is required.
@@ -2074,15 +2145,7 @@ class AsyncStreamedFileMixin:
                 self._remaining_bytes = chunk_to_write
                 break
 
-            headers = {
-                "Content-Length": str(chunk_size),
-                "Content-Range": f"bytes {self._chunk_start_pos}-{self._chunk_start_pos + chunk_size - 1}/*",
-            }
-            response = await self.fs._msgraph_put(
-                self._upload_session_url,
-                content=chunk_to_write,
-                headers=headers,
-            )
+            response = await self._upload_fragment(chunk_to_write)
             self._upload_expiration_dt = datetime.datetime.fromisoformat(
                 response.json()["expirationDateTime"]
             )
@@ -2092,6 +2155,47 @@ class AsyncStreamedFileMixin:
         if self.autocommit and final:
             await self._commit()
         return not final
+
+    async def _upload_fragment(self, fragment: bytes) -> Response:
+        """Upload a fragment of the file to the current upload session.
+
+        If the outcome of the upload is unknown (timeout, 500, 502, 504), the
+        upload session is queried to know if the fragment was received before
+        sending it again: sending again a fragment already received fails.
+
+        see https://learn.microsoft.com/en-us/graph/api/driveitem-createuploadsession?view=graph-rest-1.0#resuming-an-in-progress-upload
+        """
+        start = self._chunk_start_pos
+        end = start + len(fragment) - 1
+        headers = {
+            "Content-Length": str(len(fragment)),
+            "Content-Range": f"bytes {start}-{end}/*",
+        }
+        retry_policy = self.fs.retry_policy
+        for attempt in range(retry_policy.retries):
+            try:
+                return await self.fs._msgraph_put(
+                    self._upload_session_url,
+                    content=fragment,
+                    headers=headers,
+                    idempotent=False,
+                )
+            except Exception as e:
+                if not is_uncertain_failure(e) or attempt == retry_policy.retries - 1:
+                    raise
+                _logger.debug("Upload of fragment %s-%s failed: %r", start, end, e)
+            status = await self.fs._msgraph_get(self._upload_session_url)
+            next_expected = status.json().get("nextExpectedRanges") or []
+            next_start = int(next_expected[0].split("-")[0]) if next_expected else None
+            if next_start is None or next_start > end:
+                # the fragment was received
+                return status
+            if next_start != start:
+                raise RuntimeError(
+                    f"Fragment {start}-{end} was partially received by the upload "
+                    f"session: next expected ranges {next_expected}"
+                )
+            await retry_policy.backoff(attempt)
 
     async def _initiate_upload(self):
         if self.autocommit and self.tell() < self.blocksize:
