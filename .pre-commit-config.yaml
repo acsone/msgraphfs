@@ -20,3 +20,4 @@ repos:
     hooks:
       - id: docformatter
         args: ["--in-place", "--wrap-summaries=88"]
+        additional_dependencies: [tomli]
