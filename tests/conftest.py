@@ -1,10 +1,17 @@
+import base64
+import hashlib
 import json
 import os
+import secrets
+import sys
 import time
 import uuid
 import warnings
+import webbrowser
 from contextlib import asynccontextmanager, contextmanager
 from functools import partial
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from urllib.parse import parse_qs, urlencode, urlparse
 
 import fsspec
 import keyring
@@ -108,7 +115,7 @@ def pytest_addoption(parser: pytest.Parser) -> None:
     parser.addoption(
         "--auth-redirect-uri",
         action="store",
-        default="http://localhost:8069",
+        default="http://localhost:8069/microsoft_account/authentication",
         help="The redirect url to use to get retrieve the auth code from Microsoft Graph API",
     )
 
@@ -213,6 +220,107 @@ def _get_and_check_tokens(
     return tokens
 
 
+class _CallbackHandler(BaseHTTPRequestHandler):
+    result = {}
+    redirect_uri = None
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+
+    def do_GET(self):
+        url = urlparse(self.path)
+        query = {k: v[0] for k, v in parse_qs(url.query).items()}
+        if url.path != urlparse(self.redirect_uri).path or not (
+            "code" in query or "error" in query
+        ):
+            self.send_error(404)
+            return
+        _CallbackHandler.result = query
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.end_headers()
+        message = (
+            "Authentication failed, see the terminal."
+            if "error" in query
+            else "Authentication done, you can close this window."
+        )
+        self.wfile.write(f"<html><body><p>{message}</p></body></html>".encode())
+
+    def log_message(self, format, *args):
+        pass
+
+
+def interactive_login(
+    client_id: str,
+    client_secret: str,
+    tenant_id: str,
+    redirect_uri: str,
+    open_browser: bool = True,
+) -> dict:
+
+    login_url = f"https://login.microsoftonline.com/{tenant_id}/oauth2/v2.0"
+    authorize_url = f"{login_url}/authorize"
+    token_url = f"{login_url}/token"
+    verifier = secrets.token_urlsafe(64)
+    challenge = (
+        base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest())
+        .rstrip(b"=")
+        .decode()
+    )
+    state = secrets.token_urlsafe(16)
+    url = f"{authorize_url}?" + urlencode(
+        {
+            "client_id": client_id,
+            "response_type": "code",
+            "redirect_uri": redirect_uri,
+            "response_mode": "query",
+            "scope": "https://graph.microsoft.com/.default",
+            "state": state,
+            "code_challenge": challenge,
+            "code_challenge_method": "S256",
+        }
+    )
+    redirect = urlparse(redirect_uri)
+    _CallbackHandler.redirect_uri = redirect_uri
+    server = HTTPServer((redirect.hostname, redirect.port), _CallbackHandler)
+    print(f"Open this URL to sign in:\n{url}\n", file=sys.stderr)
+    if open_browser:
+        webbrowser.open(url)
+    _CallbackHandler.result = {}
+    try:
+        while not _CallbackHandler.result:
+            server.handle_request()
+    finally:
+        server.server_close()
+    result = _CallbackHandler.result
+    if "error" in result:
+        raise SystemExit(
+            f"Authorization error: {result['error']}: "
+            f"{result.get('error_description', '')}"
+        )
+    if result.get("state") != state:
+        raise SystemExit("Authorization error: state mismatch")
+    data = {
+        "grant_type": "authorization_code",
+        "client_id": client_id,
+        "client_secret": client_secret,
+        "redirect_uri": redirect_uri,
+        "code": result["code"],
+        "code_verifier": verifier,
+        "scope": SCOPES,
+    }
+    response = requests.post(url=token_url, data=data, timeout=60)
+    if response.status_code != 200:
+        try:
+            detail = response.json().get("error_description", response.text)
+        except ValueError:
+            detail = response.text
+        raise Exception(detail)
+    tokens = response.json()
+    _store_tokens_in_keyring(client_id=client_id, tenant_id=tenant_id, tokens=tokens)
+    return tokens
+
+
 def _create_fs(request, fs_type, asynchronous=False) -> fsspec.AbstractFileSystem:
     if fs_type == "msgdrive":
         client_id = request.config.getoption("--client-id") or os.getenv(
@@ -255,6 +363,11 @@ def _create_fs(request, fs_type, asynchronous=False) -> fsspec.AbstractFileSyste
             client_id=client_id,
             client_secret=client_secret,
             tenant_id=tenant_id,
+        ) or interactive_login(
+            client_id=client_id,
+            client_secret=client_secret,
+            tenant_id=tenant_id,
+            redirect_uri=auth_redirect_uri,
         )
         if not tokens and not auth_code:
             raise Exception(
