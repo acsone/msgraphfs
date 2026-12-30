@@ -149,6 +149,18 @@ def parse_msgraph_url(url_path):  # noqa: C901
             return site_name, path_parts[0], "/" + "/".join(path_parts[1:])
 
 
+def check_no_parent_segment(path: str):
+    """Raise FileNotFoundError if a path contains a ".." segment.
+
+    Graph refuses them, but the HTTP client resolves them before sending the
+    request: the path would silently designate an item outside the expected
+    directory (e.g. the root of a DirFileSystem). As in the object stores, ".."
+    is a name like any other, which can't exist on SharePoint.
+    """
+    if ".." in path.split("/"):
+        raise FileNotFoundError(f"File not found: {path}")
+
+
 def wrap_http_not_found_exceptions(func):
     """Wrap a function that calls an HTTP request to handle 404 errors."""
 
@@ -530,8 +542,8 @@ class AbstractMSGraphFS(AsyncFileSystem):
         Returns:
         str: The item ID of the file or directory if it exists, otherwise None.
         """
-        url = await self._path_to_url_async(path)
         try:
+            url = await self._path_to_url_async(path)
             response = await self._msgraph_get(url, params={"select": "id"})
             return response.json()["id"]
         except FileNotFoundError:
@@ -664,6 +676,7 @@ class AbstractMSGraphFS(AsyncFileSystem):
             status of the copy operation from a different process or machine (for exemple, in
             a web application).
         """
+        check_no_parent_segment(path2)
         source_item_id = await self._get_item_id(path1, throw_on_missing=True)
         url = await self._path_to_url_async(
             path1, item_id=source_item_id, action="copy"
@@ -890,16 +903,16 @@ class AbstractMSGraphFS(AsyncFileSystem):
         )
 
     async def _isfile(self, path: str) -> bool:
-        url = await self._path_to_url_async(path)
         try:
+            url = await self._path_to_url_async(path)
             response = await self._msgraph_get(url, params={"select": "file"})
         except FileNotFoundError:
             return False
         return response.json().get("file") is not None
 
     async def _isdir(self, path: str) -> bool:
-        url = await self._path_to_url_async(path)
         try:
+            url = await self._path_to_url_async(path)
             response = await self._msgraph_get(url, params={"select": "folder"})
         except FileNotFoundError:
             return False
@@ -912,6 +925,7 @@ class AbstractMSGraphFS(AsyncFileSystem):
 
     async def _mkdir(self, path, create_parents=True, exist_ok=False, **kwargs) -> str:
         path = self._strip_protocol(path).rstrip("/")
+        check_no_parent_segment(path)
         parent, child = split_parent_child(path)
         parent_id = await self._get_item_id(parent)
         if not parent_id and not create_parents:
@@ -973,6 +987,7 @@ class AbstractMSGraphFS(AsyncFileSystem):
             await self.__delete_item(path, **kwargs)
 
     async def _mv(self, path1, path2, **kwargs):
+        check_no_parent_segment(path2)
         source_item_id = await self._get_item_id(path1, throw_on_missing=True)
         url = await self._path_to_url_async(path1, item_id=source_item_id)
         path2 = self._strip_protocol(path2)
@@ -1034,6 +1049,7 @@ class AbstractMSGraphFS(AsyncFileSystem):
             Additional parameters used for s3 methods.  Typically used for
             ServerSideEncryption.
         """
+        check_no_parent_segment(path)
         if ("r" in mode or "a" in mode) and not self.isfile(path):
             raise FileNotFoundError(f"File not found: {path}")
         if "a" in mode and not size:
@@ -1052,6 +1068,7 @@ class AbstractMSGraphFS(AsyncFileSystem):
         )
 
     async def open_async(self, path, mode="rb", **kwargs):
+        check_no_parent_segment(path)
         if ("r" in mode or "a" in mode) and not await self._isfile(path):
             raise FileNotFoundError(f"File not found: {path}")
         if "b" not in mode or kwargs.get("compression"):
@@ -1733,6 +1750,7 @@ class MSGDriveFS(AbstractMSGraphFS):
 
         action = action and f"/{action}" if action else ""
         path = self._strip_protocol(path).rstrip("/")
+        check_no_parent_segment(path)
         if path and not path.startswith("/"):
             path = "/" + path
         if path:
