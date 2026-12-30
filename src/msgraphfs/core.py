@@ -558,6 +558,27 @@ class AbstractMSGraphFS(AsyncFileSystem):
 
     get_item_id = sync_wrapper(_get_item_id)
 
+    async def _get_item(
+        self, path: str, select: str, item_id: str | None = None
+    ) -> dict:
+        """Get the given properties of a file or directory in a single request.
+
+        Raises FileNotFoundError if the item doesn't exist.
+        """
+        url = await self._path_to_url_async(path, item_id=item_id)
+        response = await self._msgraph_get(url, params={"select": select})
+        return response.json()
+
+    async def _is_empty_directory(self, path: str, item_id: str) -> bool:
+        """Check if the directory with the given item ID has no children.
+
+        The children are requested instead of relying on the childCount
+        property: the result is used to allow a permanent deletion.
+        """
+        url = await self._path_to_url_async(path, item_id=item_id, action="children")
+        response = await self._msgraph_get(url, params={"select": "id", "top": 1})
+        return not response.json().get("value")
+
     async def _get_item_reference(self, path: str, item_id: str | None = None) -> dict:
         """Return a dictionary with information about the item reference of the given
         path.
@@ -857,7 +878,7 @@ class AbstractMSGraphFS(AsyncFileSystem):
         except HTTPStatusError as e:
             if (
                 not e.response.status_code == 422
-                and "getChildrenOnNonFolder" not in e.response.content
+                and "getChildrenOnNonFolder" not in e.response.text
             ):
                 raise e
         if not items:
@@ -882,21 +903,27 @@ class AbstractMSGraphFS(AsyncFileSystem):
         **kwargs,
     ):
         url = await self._path_to_url_async(path, item_id=item_id, action="content")
-        headers = kwargs.get("headers", {})
-        if start is not None or end is not None:
-            range = await self._process_limits(path, start, end)
-            # range is expressed as "bytes={start}-{end}"
-            # extract start and end values from the range string
-            # to know if we are at the end of the file
-            rstart, rend = parse_range_header(range)
-            if rend is not None:
-                size = await self._size(path)
-                if rend > size:
-                    rend = size
-                if rstart and rend and (rstart > rend or rstart == rend == size):
-                    return b""
-            headers["Range"] = range
-        response = await self._msgraph_get(url, headers=headers)
+        headers = dict(kwargs.get("headers") or {})
+        if start is None and end is None:
+            response = await self._msgraph_get(url, headers=headers)
+            return response.content
+        if end == 0:
+            return b""
+        range = await self._process_limits(path, start, end)
+        # range is expressed as "bytes={start}-{end}", the end is inclusive.
+        # An inverted range is invalid: the server would ignore it and return
+        # the whole content
+        rstart, rend = parse_range_header(range)
+        if rstart is not None and rend is not None and rstart > rend:
+            return b""
+        headers["Range"] = range
+        try:
+            response = await self._msgraph_get(url, headers=headers)
+        except HTTPStatusError as e:
+            # the range starts after the end of the file
+            if e.response.status_code == 416:
+                return b""
+            raise
         return response.content
 
     async def _pipe_file(self, path: str, value: bytes, **kwargs):
@@ -918,9 +945,10 @@ class AbstractMSGraphFS(AsyncFileSystem):
             rpath = self._parent(rpath)
 
     async def _rm_file(self, path: str, item_id: str | None = None, **kwargs):
-        if not await self._isfile(path):
+        item = await self._get_item(path, "id,file", item_id=item_id)
+        if item.get("file") is None:
             raise FileNotFoundError(f"File not found: {path}")
-        await self.__delete_item(path, item_id=item_id, **kwargs)
+        await self.__delete_item(path, item_id=item["id"], **kwargs)
 
     async def _copy(
         self,
@@ -981,8 +1009,7 @@ class AbstractMSGraphFS(AsyncFileSystem):
         if not parent_id and not create_parents:
             raise FileNotFoundError(f"Parent directory does not exists: {parent}")
         if not parent_id:
-            await self._mkdir(parent, create_parents=create_parents)
-            parent_id = await self._get_item_id(parent)
+            parent_id = await self._mkdir(parent, create_parents=create_parents)
         url = await self._path_to_url_async(path, item_id=parent_id, action="children")
         response = await self._msgraph_post(
             url,
@@ -1018,12 +1045,15 @@ class AbstractMSGraphFS(AsyncFileSystem):
             directory will be deleted and moved to the recycle bin. If False,
             the directory will be permanently deleted. Default is False.
         """
-        if not await self._isdir(path):
+        try:
+            item = await self._get_item(path, "id,folder")
+        except FileNotFoundError as e:
+            raise FileNotFoundError(f"Directory not found: {path}") from e
+        if item.get("folder") is None:
             raise FileNotFoundError(f"Directory not found: {path}")
-        if await self._ls(path):
+        if not await self._is_empty_directory(path, item["id"]):
             raise OSError(f"Directory not empty: {path}")
-        item_id = await self._get_item_id(path, throw_on_missing=True)
-        await self.__delete_item(path, item_id=item_id, **kwargs)
+        await self.__delete_item(path, item_id=item["id"], **kwargs)
 
     rmdir = sync_wrapper(_rmdir)  # not into the list of async methods to auto wrap
 
@@ -1032,9 +1062,14 @@ class AbstractMSGraphFS(AsyncFileSystem):
         if not isinstance(paths, list):
             paths = [path]
         for path in paths:
-            if not recursive and await self._isdir(path) and await self._ls(path):
+            item = await self._get_item(path, "id,folder")
+            if (
+                not recursive
+                and item.get("folder") is not None
+                and not await self._is_empty_directory(path, item["id"])
+            ):
                 raise OSError(f"Directory not empty: {path}")
-            await self.__delete_item(path, **kwargs)
+            await self.__delete_item(path, item_id=item["id"], **kwargs)
 
     async def _mv(self, path1, path2, **kwargs):
         source_item_id = await self._get_item_id(path1, throw_on_missing=True)
@@ -1100,10 +1135,7 @@ class AbstractMSGraphFS(AsyncFileSystem):
             Additional parameters used for s3 methods.  Typically used for
             ServerSideEncryption.
         """
-        if ("r" in mode or "a" in mode) and not self.isfile(path):
-            raise FileNotFoundError(f"File not found: {path}")
-        if "a" in mode and not size:
-            size = self.size(path)
+        item_id, item_size = self._get_item_to_open(path, mode, item_id=item_id)
         return MSGraphBufferedFile(
             fs=self,
             path=path,
@@ -1112,28 +1144,39 @@ class AbstractMSGraphFS(AsyncFileSystem):
             autocommit=autocommit,
             cache_type=cache_type,
             cache_options=cache_options,
-            size=size,
-            item_id=item_id or self.get_item_id(path),
+            size=size or item_size,
+            item_id=item_id,
             **kwargs,
         )
 
-    async def open_async(self, path, mode="rb", **kwargs):
-        if ("r" in mode or "a" in mode) and not await self._isfile(path):
+    async def _async_get_item_to_open(
+        self, path: str, mode: str, item_id: str | None = None
+    ) -> tuple[str | None, int | None]:
+        """Get the item ID and the size of a file to open, in a single request.
+
+        The item ID is None if the file doesn't exist yet. The size is
+        only given for the modes requiring an existing file.
+        """
+        if "r" not in mode and "a" not in mode:
+            return item_id or await self._get_item_id(path), None
+        item = await self._get_item(path, "id,file,size", item_id=item_id)
+        if item.get("file") is None:
             raise FileNotFoundError(f"File not found: {path}")
+        return item["id"], item.get("size", 0)
+
+    _get_item_to_open = sync_wrapper(_async_get_item_to_open)
+
+    async def open_async(self, path, mode="rb", **kwargs):
+        # we must provide the size of the file to the constructor
+        # to avoid the need to call the info method from within the constructor
+        # since in case of async running, the _info method is a coroutine
+        # and it's not allowed to call a coroutine from a constructor. If the
+        # size is provided, the info method will not be called from the constructor
+        item_id, size = await self._async_get_item_to_open(
+            path, mode, item_id=kwargs.pop("item_id", None)
+        )
         if "b" not in mode or kwargs.get("compression"):
             raise ValueError
-        size = None
-        item_id = kwargs.get("item_id") or await self._get_item_id(
-            path, throw_on_missing=False
-        )
-        if "rb" in mode or "a" in mode:
-            # we must provice the size of the file to the constructor
-            # to avoid the need to call the info method from within the constructor
-            # since in case of async running, the _info method is a coroutine
-            # and it's not allowed to call a coroutine from a constructor. If the
-            # size is provided, the info method will not be called from the constructor
-            info = await self._info(path)
-            size = info["size"]
         return MSGraphStreamedFile(
             self, path, mode, size=size, item_id=item_id, **kwargs
         )
@@ -1983,16 +2026,30 @@ class AsyncStreamedFileMixin:
             if self.blocksize % (320 * 1024) != 0:
                 raise ValueError("block_size must be a multiple of 320 KiB")
         self._item_id = kwargs.get("item_id")
-        self._append_mode = "a" in self.mode and self.item_id is not None
+        # If an item_id is given, even None, the item was already looked up: None
+        # means that the file doesn't exist yet
+        self._item_id_resolved = "item_id" in kwargs
+        self._append_mode = "a" in self.mode
         if self._append_mode:
             self.loc = kwargs.get("size", 0)
         self._reset_session_info()
 
     @property
     async def item_id(self):
-        if self._item_id is None:
+        if self._item_id is None and not self._item_id_resolved:
             self._item_id = await self.fs._get_item_id(self.path)
+            self._item_id_resolved = True
         return self._item_id
+
+    def _update_item_id(self, response: Response | None = None):
+        """Update the item ID once the content is written.
+
+        Without the item in the response, it's looked up when needed.
+        """
+        try:
+            self._item_id = response.json()["id"]
+        except (AttributeError, KeyError, TypeError, ValueError):
+            self._item_id_resolved = self._item_id is not None
 
     async def _get_item_id(self):
         return await self.item_id
@@ -2056,7 +2113,8 @@ class AsyncStreamedFileMixin:
             parent_id = await self.fs._get_item_id(parent_path, throw_on_missing=True)
             item_id = f"{parent_id}:/{quote(file_name)}:"
         url = self.fs._path_to_url(self.path, item_id=item_id, action="content")
-        await self.fs._msgraph_put(url, content=data, headers=headers)
+        response = await self.fs._msgraph_put(url, content=data, headers=headers)
+        self._update_item_id(response)
         self.fs.invalidate_cache(self.path)
 
     async def _abort_upload_session(self):
@@ -2070,7 +2128,8 @@ class AsyncStreamedFileMixin:
         if self._upload_session_url and self._is_upload_session_expired:
             raise RuntimeError("The upload session has expired.")
         if self._upload_session_url:
-            await self.fs._msgraph_post(self._upload_session_url)
+            response = await self.fs._msgraph_post(self._upload_session_url)
+            self._update_item_id(response)
         self._reset_session_info()
 
     async def _commit(self):
@@ -2083,6 +2142,7 @@ class AsyncStreamedFileMixin:
                 _logger.debug("Empty file committed %s" % self)
                 await self._abort_upload_session()
                 await self.fs._touch(self.path, **self.kwargs)
+                self._update_item_id()
         elif not self._upload_session_url:
             if self.buffer is not None:
                 if not append_no_write:
@@ -2227,7 +2287,7 @@ class AsyncStreamedFileMixin:
 
     async def _fetch_range(self, start, end) -> bytes:
         """Get the specified set of bytes from remote."""
-        item_id = await self.fs._get_item_id(self.path)
+        item_id = await self.item_id
         return await self.fs._cat_file(self.path, start=start, end=end, item_id=item_id)
 
     @property
