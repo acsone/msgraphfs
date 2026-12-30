@@ -183,21 +183,18 @@ def parse_msgraph_url(url_path):  # noqa: C901
             return site_name, path_parts[0], "/" + "/".join(path_parts[1:])
 
 
-def have_nested_paths(paths: list[str]) -> bool:
-    """Check if a path is given twice or is inside another one.
+def iter_parents(path: str):
+    """Iterate over the parents of a path without leading "/", up to the root ("")."""
+    while path:
+        path = split_parent_child(path)[0]
+        yield path
 
-    The names are not case sensitive on SharePoint.
-    """
-    keys = [path.strip("/").lower() for path in paths]
-    unique_keys = set(keys)
-    if len(unique_keys) != len(keys):
-        return True
-    for key in unique_keys:
-        while key:
-            key = split_parent_child(key)[0]
-            if key in unique_keys:
-                return True
-    return False
+
+def raise_first_error(results: list):
+    """Raise the first exception found in the results of coroutines."""
+    for result in results:
+        if isinstance(result, BaseException):
+            raise result
 
 
 async def gather_in_order(*coros):
@@ -207,9 +204,7 @@ async def gather_in_order(*coros):
     as if they were awaited one after the other.
     """
     results = await asyncio.gather(*coros, return_exceptions=True)
-    for result in results:
-        if isinstance(result, BaseException):
-            raise result
+    raise_first_error(results)
     return results
 
 
@@ -1187,38 +1182,88 @@ class AbstractMSGraphFS(AsyncFileSystem):
 
     rmdir = sync_wrapper(_rmdir)  # not into the list of async methods to auto wrap
 
-    async def _rm(self, path, recursive=False, batch_size=None, **kwargs):
-        paths = path if isinstance(path, list) else [path]
-        if have_nested_paths([self._strip_protocol(p) for p in paths]):
-            # the result depends on the order: e.g. a file, then its directory
-            groups = [[p] for p in paths]
-        else:
-            groups = [paths]
-        for group in groups:
-            # nothing is deleted if one of the items can't be
-            items = await self._run_all(
-                [self._get_item_to_rm(p, recursive) for p in group],
-                batch_size=batch_size,
-            )
-            for item in items:
-                if isinstance(item, BaseException):
-                    raise item
-            results = await self._run_all(
-                [
-                    self.__delete_item(p, item_id=item["id"], **kwargs)
-                    for p, item in zip(group, items, strict=True)
-                ],
-                batch_size=batch_size,
-            )
-            for result in results:
-                if isinstance(result, BaseException):
-                    raise result
+    async def _rm(
+        self, path, recursive=False, batch_size=None, maxdepth=None, **kwargs
+    ):
+        """Delete files or directories.
 
-    async def _get_item_to_rm(self, path: str, recursive: bool) -> dict:
+        All the items are checked first: nothing is deleted if one of them
+        is missing or, unless recursive is True, is a non-empty directory.
+
+        Parameters
+        ----------
+        path: str or list of str
+            Files or directories to delete. The paths containing "*" or "?" are
+            expanded. As "[" is allowed in the names on SharePoint, a path
+            containing "[" but none of these characters is a literal name.
+        recursive: bool
+            If True, delete the directories with their content.
+        batch_size: int
+            Number of requests sent at the same time.
+        maxdepth: int
+            Not supported: a directory is always deleted with its whole content.
+        use_recycle_bin : bool
+            If specified, the value will be used instead of the default value
+            of the use_recycle_bin attribute of the class.
+        """
+        if maxdepth is not None:
+            raise NotImplementedError("maxdepth is not supported by rm")
+        paths = await self._expand_paths_to_rm(path)
+        # the directories with some of their content also in the paths
+        parents = {
+            parent for key in paths for parent in iter_parents(key) if parent in paths
+        }
+        items = await self._run_all(
+            [
+                self._get_item_to_rm(p, allow_content=recursive or key in parents)
+                for key, p in paths.items()
+            ],
+            batch_size=batch_size,
+        )
+        raise_first_error(items)
+        items = dict(zip(paths, items, strict=True))
+        if recursive:
+            # the content is deleted with its directory
+            keys = [k for k in paths if parents.isdisjoint(iter_parents(k))]
+        else:
+            keys = [k for k in paths if k not in parents]
+        results = await self._run_all(
+            [
+                self.__delete_item(paths[key], item_id=items[key]["id"], **kwargs)
+                for key in keys
+            ],
+            batch_size=batch_size,
+        )
+        raise_first_error(results)
+        if recursive:
+            return
+        # must be empty now that their content given in the paths is deleted
+        for key in sorted(parents, reverse=True):
+            item = await self._get_item_to_rm(paths[key])
+            await self.__delete_item(paths[key], item_id=item["id"], **kwargs)
+
+    async def _expand_paths_to_rm(self, path: str | list[str]) -> dict[str, str]:
+        """Expand the patterns and remove the duplicates.
+
+        Returns the paths by key. The keys are in lower case, since the
+        names are not case sensitive on SharePoint.
+        """
+        paths = []
+        for p in path if isinstance(path, (list, tuple, set)) else [path]:
+            p = self._strip_protocol(p)
+            paths.extend(await self._glob(p) if "*" in p or "?" in p else [p])
+        if not paths:
+            raise FileNotFoundError(f"File not found: {path}")
+        result = {}
+        for p in paths:
+            result.setdefault(p.strip("/").lower(), p)
+        return result
+
+    async def _get_item_to_rm(self, path: str, allow_content: bool = False) -> dict:
         """Get the item to delete, after checking that it can be."""
         item = await self._get_item(path, "id,folder")
         if (
-            not recursive
+            not allow_content
             and item.get("folder") is not None
             and not await self._is_empty_directory(path, item["id"])
         ):

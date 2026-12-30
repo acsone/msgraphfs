@@ -13,7 +13,7 @@ import pytest
 from fsspec.asyn import AsyncFileSystem, sync
 
 from msgraphfs import MSGDriveFS
-from msgraphfs.core import DEFAULT_CONCURRENCY, have_nested_paths
+from msgraphfs.core import DEFAULT_CONCURRENCY
 
 DRIVE = "/v1.0/drives/D"
 UPLOAD_URL = "https://graph.microsoft.com/upload"
@@ -30,11 +30,24 @@ class FakeGraph:
         self.requests = []
         self.items = {
             "": {"id": "ROOT", "folder": FOLDER},
-            "/dir": {"id": "DIR", "folder": FOLDER},
-            "/dir/sub": {"id": "SUB", "folder": FOLDER},
-            "/dir/file": {"id": "FILE", "file": FILE, "size": len(CONTENT)},
+            "/dir": self.item("DIR", "", "dir", folder=FOLDER),
+            "/dir/sub": self.item("SUB", "/dir", "sub", folder=FOLDER),
+            "/dir/file": self.item(
+                "FILE", "/dir", "file", file=FILE, size=len(CONTENT)
+            ),
         }
+        self.children = [self.items["/dir/file"], self.items["/dir/sub"]]
         self.status = None
+
+    @staticmethod
+    def item(item_id, parent, name, **facets):
+        parent_reference = {"path": f"/drives/D/root:{parent}"}
+        return {
+            "id": item_id,
+            "name": name,
+            "parentReference": parent_reference,
+            **facets,
+        }
 
     def __call__(self, request):
         path = unquote(request.url.raw_path.decode().split("?")[0])
@@ -58,6 +71,8 @@ class FakeGraph:
                 },
             )
         if path.endswith("/permanentDelete"):
+            item_id = path.split("/")[-2]
+            self.children = [c for c in self.children if c["id"] != item_id]
             return httpx.Response(204)
         if path.endswith("/children"):
             name = json.loads(request.content)["name"]
@@ -68,8 +83,11 @@ class FakeGraph:
         if path.endswith("/content"):
             return self._get_content(request.headers.get("Range"))
         if path.endswith("/children"):
-            children = {f"{DRIVE}/items/DIR/children": [{"id": "FILE"}, {"id": "SUB"}]}
-            return httpx.Response(200, json={"value": children.get(path, [])})
+            is_dir = path.removeprefix(DRIVE) in (
+                "/items/DIR/children",
+                "/root:/dir:/children",
+            )
+            return httpx.Response(200, json={"value": self.children if is_dir else []})
         item = self.items.get(path.removeprefix(f"{DRIVE}/root").strip(":"))
         return httpx.Response(200 if item else 404, json=item or {})
 
@@ -324,29 +342,72 @@ def test_rm_deletes_nothing_if_an_item_is_missing(concurrent_graph, concurrent_f
     assert not deleted(concurrent_graph)
 
 
-def test_rm_nested_paths_in_order(concurrent_graph, concurrent_fs):
-    concurrent_fs.rm(["/dir/file", "/dir/sub", "/dir"], recursive=True)
-    assert concurrent_graph.max_running == 1
-    assert deleted(concurrent_graph) == [
+def test_rm_duplicates(graph, fs):
+    fs.rm(["/dir/file", "/dir/file", "/dir/FILE/"])
+    assert deleted(graph) == ["POST /items/FILE/permanentDelete"]
+
+
+NESTED = ["/dir", "/dir/file", "/dir/sub"]
+
+
+@pytest.mark.parametrize("paths", [NESTED, NESTED[::-1]])
+def test_rm_nested_paths(graph, fs, paths):
+    fs.rm(paths)
+    assert sorted(deleted(graph)[:2]) == [
         "POST /items/FILE/permanentDelete",
         "POST /items/SUB/permanentDelete",
-        "POST /items/DIR/permanentDelete",
     ]
+    assert deleted(graph)[2:] == ["POST /items/DIR/permanentDelete"]
+
+
+def test_rm_nested_paths_recursive(graph, fs):
+    fs.rm(NESTED, recursive=True)
+    assert deleted(graph) == ["POST /items/DIR/permanentDelete"]
+
+
+def test_rm_nested_paths_with_other_content(graph, fs):
+    # /dir/sub is not given
+    with pytest.raises(OSError, match="Directory not empty: /dir"):
+        fs.rm(["/dir", "/dir/file"])
+    assert "POST /items/DIR/permanentDelete" not in graph.requests
+
+
+def test_rm_nested_missing_path(graph, fs):
+    with pytest.raises(FileNotFoundError):
+        fs.rm(["/dir", "/dir/unknown"], recursive=True)
+    assert not deleted(graph)
+
+
+def test_rm_maxdepth_not_supported(graph, fs):
+    with pytest.raises(NotImplementedError):
+        fs.rm("/dir", recursive=True, maxdepth=1)
+    assert not graph.requests
 
 
 @pytest.mark.parametrize(
-    "paths, expected",
-    [
-        (["/a", "/b"], False),
-        (["/a", "/a-b", "/ab"], False),
-        (["/a", "/a"], True),
-        (["/a", "/A/"], True),
-        (["/a", "/a-b", "/a/b/c"], True),
-        (["/", "/a"], True),
-    ],
+    "path, expected",
+    [("/dir/*", ["FILE", "SUB"]), ("/dir/f*", ["FILE"]), ("/dir/fil?", ["FILE"])],
 )
-def test_have_nested_paths(paths, expected):
-    assert have_nested_paths(paths) is expected
+def test_rm_pattern(graph, fs, path, expected):
+    fs.rm(path)
+    assert sorted(deleted(graph)) == [
+        f"POST /items/{item_id}/permanentDelete" for item_id in expected
+    ]
+
+
+def test_rm_pattern_without_match(graph, fs):
+    with pytest.raises(FileNotFoundError):
+        fs.rm("/dir/*.txt")
+    assert not deleted(graph)
+
+
+def test_rm_brackets_are_literal(graph, fs):
+    # as a pattern, it would match /dir/file
+    with pytest.raises(FileNotFoundError):
+        fs.rm("/dir/fil[e]")
+    graph.items["/dir/fil[e]"] = {"id": "BRACKETS", "file": FILE}
+    fs.rm("/dir/fil[e]")
+    assert deleted(graph) == ["POST /items/BRACKETS/permanentDelete"]
 
 
 def test_mv(concurrent_graph, concurrent_fs):
@@ -362,8 +423,7 @@ def test_mv_error_of_the_source_first(concurrent_fs):
 
 
 def tree(directory, name, **facets):
-    parent = {"path": f"/drives/D/root:{directory}"}
-    return {"id": name, "name": name, "parentReference": parent, **facets}
+    return FakeGraph.item(name, directory, name, **facets)
 
 
 @pytest.fixture

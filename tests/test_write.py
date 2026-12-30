@@ -91,6 +91,23 @@ def test_bulk_rm(temp_fs):
         assert not fs.exists(file)
 
 
+def test_rm_pattern(temp_fs):
+    fs = temp_fs
+    fs.pipe({f"/{name}": b"a" for name in ["a1.txt", "a[1].txt", "b.txt", "c.csv"]})
+    # "[" is allowed in the names: it's not a pattern
+    fs.rm("/a[1].txt")
+    assert fs.ls("/", detail=False) == ["/a1.txt", "/b.txt", "/c.csv"]
+    fs.rm("/*.txt")
+    assert fs.ls("/", detail=False) == ["/c.csv"]
+
+
+def test_rm_nested_paths(temp_nested_fs):
+    fs = temp_nested_fs
+    nested = "/nested/nested2"
+    fs.rm([nested, f"{nested}/file1", f"{nested}/file2", f"{nested}/file2"])
+    assert fs.ls("/nested", detail=False) == ["/nested/file1", "/nested/file2"]
+
+
 def test_rmdir(temp_nested_fs):
     fs = temp_nested_fs
     assert fs.exists("/emptyfile")
