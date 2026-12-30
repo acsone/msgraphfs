@@ -6,6 +6,7 @@ from .core import (
     MSGraphStreamedFile,
     parse_msgraph_url,
 )
+from .retry import RetryPolicy
 
 # Register MSGDriveFS for all supported protocols
 # Use clobber=True to allow re-registration

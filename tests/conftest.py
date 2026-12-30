@@ -653,9 +653,8 @@ def name_clash(request):
 
 @pytest.fixture(scope="function")
 def temp_encoded_fs(fs):
-    """A temporary empty filesystem whose root folder name needs percent
-    encoding in the Graph URL (space, "#", "%" and non-ASCII characters).
-    """
+    """A temporary empty filesystem whose root folder name needs percent encoding in the
+    Graph URL (space, "#", "%" and non-ASCII characters)."""
     with _temp_dir(fs) as temp_dir_name:
         root = f"{temp_dir_name}/Dir #1 %20 \u00e9"
         fs.makedirs(root)

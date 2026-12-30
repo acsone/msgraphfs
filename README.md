@@ -91,8 +91,13 @@ The `storage_options` can be instantiated with the following authentication para
 - `drive_id`: Specific drive ID (bypasses site/drive discovery)
 - `oauth2_client_params`: Pre-built OAuth2 parameters dict
 - `use_recycle_bin`: Enable recycle bin operations (default: False)
+- `retries`: Maximum number of attempts for a request (default: 5)
+- `max_retry_wait`: Maximum delay in seconds to wait before retrying a throttled request (default: 60)
+- `user_agent`: User-Agent sent to Microsoft Graph (default: `ISV|ACSONE|msgraphfs/<version>`)
 
-For more details on all available parameters, see the [MSGDriveFS documentation](https://github.com/your-repo/msgraphfs).
+See [Retries and throttling](#retries-and-throttling) for details on the last three.
+
+For more details on all available parameters, see the docstring of [`MSGDriveFS`](https://github.com/acsone/msgraphfs/blob/main/src/msgraphfs/core.py) (or `help(MSGDriveFS)`).
 
 The following environment variables can be set and will be automatically detected:
 - `MSGRAPHFS_CLIENT_ID` (or `AZURE_CLIENT_ID` as fallback)
@@ -162,6 +167,46 @@ with fs.open("/document.docx", mode="r") as f:
 # Get detailed permissions for files and folders
 permissions = fs.get_permissions("/sensitive-folder")
 print(f"Total permissions: {permissions['summary']['total_permissions']}")
+```
+
+#### Retries and throttling
+
+Requests to Microsoft Graph are retried following the
+[Microsoft Graph throttling guidance](https://learn.microsoft.com/en-us/graph/throttling):
+
+- **Throttled requests** (HTTP 429 and 503) are always retried, after the delay
+  given by the `Retry-After` header (or an exponential backoff if it is missing).
+  If the delay exceeds `max_retry_wait`, the error is raised immediately rather
+  than retrying too early, since throttled requests still count against the
+  usage limits. While an application is throttled on a tenant, all the
+  filesystems of the process using the same application and tenant wait before
+  sending new requests. A random delay of up to 10% of the wait (at least up to
+  0.5 second) is added, so that the waiting requests, including those of other
+  processes which received the same `Retry-After`, don't all resume at once.
+- **Connection errors** raised before the request is sent are always retried.
+- **Errors where the request may have been processed** (read timeouts, HTTP 500,
+  502 and 504) are retried only for idempotent methods (GET, HEAD, OPTIONS, PUT,
+  DELETE), to avoid running non-idempotent operations such as a copy twice. For
+  chunked uploads, the upload session is queried to know whether the chunk was
+  received before sending it again.
+
+`retries` is the maximum number of attempts for a request, including the first one.
+
+SharePoint Online prioritizes requests whose User-Agent identifies the
+application ([details](https://learn.microsoft.com/en-us/sharepoint/dev/general-development/how-to-avoid-getting-throttled-or-blocked-in-sharepoint-online)).
+By default, msgraphfs sends `ISV|ACSONE|msgraphfs/<version>`. If you use
+msgraphfs in your own application, you can identify it with the
+`NONISV|CompanyName|AppName/Version` format for an application used within your
+organization, or `ISV|CompanyName|AppName/Version` for software you distribute:
+
+```python
+storage_options = {
+    "client_id": CLIENT_ID,
+    "tenant_id": TENANT_ID,
+    "client_secret": CLIENT_SECRET,
+    "max_retry_wait": 120,
+    "user_agent": "NONISV|Contoso|DataPipeline/1.0",
+}
 ```
 
 #### Integration with data processing libraries

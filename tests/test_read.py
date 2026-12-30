@@ -647,3 +647,12 @@ def test_ls_names_needing_encoding_round_trip(temp_encoded_fs):
     for path in listed:
         assert fs.info(path)["type"] == "file"
         assert fs.cat_file(path) == path[1:].encode()
+
+
+def test_percent_unencoded_name(sample_fs):
+    fs = sample_fs
+    fs.mkdir("/My Dir")
+    with fs.open("/My Dir/a.txt", "wb") as f:
+        f.write(b"test")
+    name = fs.ls("/My Dir", detail=False)[0]
+    assert name == "/My Dir/a.txt"
