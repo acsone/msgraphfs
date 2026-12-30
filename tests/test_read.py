@@ -6,6 +6,11 @@ import pytest
 
 # Test data is now provided via fixtures in conftest.py
 
+# Most filesystem operations are only tested through the sync API: it runs the
+# same coroutines as the async one. The files returned by "open" and "open_async"
+# are distinct classes, their behavior is tested for both.
+pytestmark = pytest.mark.live
+
 
 def test_ls(sample_fs):
     fs = sample_fs
@@ -30,35 +35,6 @@ def test_ls(sample_fs):
     ]
     assert fs.ls("/file.dat", False) == ["/file.dat"]
     assert fs.ls("/emptydir", False) == []
-
-
-@pytest.mark.asyncio(loop_scope="module")
-async def test_async_ls(sample_afs):
-    fs = sample_afs
-    assert await fs._ls("/", False) == [
-        "/csv",
-        "/emptydir",
-        "/nested",
-        "/test",
-        "/file.dat",
-        "/filexdat",
-    ]
-    assert await fs._ls("/test", False) == [
-        "/test/accounts.1.json",
-        "/test/accounts.2.json",
-    ]
-    assert await fs._ls("/test/accounts.1.json", False) == ["/test/accounts.1.json"]
-    assert await fs._ls("/nested", False) == [
-        "/nested/nested2",
-        "/nested/file1",
-        "/nested/file2",
-    ]
-    assert await fs._ls("/nested/nested2", False) == [
-        "/nested/nested2/file1",
-        "/nested/nested2/file2",
-    ]
-    assert await fs._ls("/file.dat", False) == ["/file.dat"]
-    assert await fs._ls("/emptydir", False) == []
 
 
 def test_ls_detail(sample_fs):
@@ -112,45 +88,6 @@ def test_info(
     )
 
 
-@pytest.mark.asyncio(loop_scope="module")
-@pytest.mark.parametrize(
-    "path, expected_type, expected_size, expected_name, expected_mimetype",
-    [
-        ("/", "directory", 0, "/", None),
-        ("/test", "directory", 0, "/test", None),
-        (
-            "/test/accounts.1.json",
-            "file",
-            133,  # pre-calculated length from test data
-            "/test/accounts.1.json",
-            "application/json",
-        ),
-    ],
-)
-async def test_async_info(
-    sample_afs, path, expected_type, expected_size, expected_name, expected_mimetype
-):
-    fs = sample_afs
-    file_info = await fs._info(path)
-    assert file_info["type"] == expected_type
-    if expected_type == "file":
-        # size for directories is not computed synchronously
-        assert file_info["size"] == expected_size
-    assert file_info["name"] == expected_name if expected_name != "/" else fs.path
-    if expected_type == "file":
-        assert file_info["mimetype"] == expected_mimetype
-
-    # date are today
-    assert (
-        file_info["mtime"] is not None
-        and file_info["mtime"].date() == datetime.datetime.now().date()
-    )
-    assert (
-        file_info["time"] is not None
-        and file_info["time"].date() == datetime.datetime.now().date()
-    )
-
-
 @pytest.mark.xfail(reason="The cache is not working at the moment but it should")
 def test_info_cached(sample_fs):
     fs = sample_fs
@@ -173,20 +110,6 @@ def test_checksum(sample_fs):
         fs.rm("/test/accounts.3.json")
 
 
-@pytest.mark.asyncio(loop_scope="module")
-async def test_async_checksum(sample_afs):
-    fs = sample_afs
-    checksum = await fs.fs._checksum(fs._join("/test"))
-    assert checksum is not None
-    # add content to test
-    await fs.fs._touch(fs._join("/test/accounts.3.json"))
-    checksum2 = await fs.fs._checksum(fs._join("/test"))
-    try:
-        assert checksum != checksum2
-    finally:
-        await fs._rm("/test/accounts.3.json")
-
-
 def test_isdir(sample_fs):
     fs = sample_fs
     assert fs.isdir("/test")
@@ -196,16 +119,6 @@ def test_isdir(sample_fs):
     assert not fs.isdir("/file.dat")
 
 
-@pytest.mark.asyncio(loop_scope="module")
-async def test_async_isdir(sample_afs):
-    fs = sample_afs
-    assert await fs._isdir("/test")
-    assert await fs._isdir("/nested")
-    assert not await fs._isdir("/test/accounts.1.json")
-    assert not await fs._isdir("/test/unknwown")
-    assert not await fs._isdir("/file.dat")
-
-
 def test_isfile(sample_fs):
     fs = sample_fs
     assert not fs.isfile("/test")
@@ -213,16 +126,6 @@ def test_isfile(sample_fs):
     assert fs.isfile("/test/accounts.1.json")
     assert fs.isfile("/file.dat")
     assert not fs.isfile("/unknwown")
-
-
-@pytest.mark.asyncio(loop_scope="module")
-async def test_async_isfile(sample_afs):
-    fs = sample_afs
-    assert not await fs._isfile("/test")
-    assert not await fs._isfile("/nested")
-    assert await fs._isfile("/test/accounts.1.json")
-    assert await fs._isfile("/file.dat")
-    assert not await fs._isfile("/unknwown")
 
 
 def test_du(sample_fs, all_test_data):
@@ -245,29 +148,6 @@ def test_du(sample_fs, all_test_data):
     assert fs.du("/file.dat") == len(all_test_data["glob_files"]["file.dat"])
 
     assert fs.du("/emptydir") == 0
-
-
-@pytest.mark.asyncio(loop_scope="module")
-async def test_async_du(sample_afs, all_test_data):
-    fs = sample_afs
-    assert await fs._du("/test") == sum(
-        [
-            len(all_test_data["files"]["test/accounts.1.json"]),
-            len(all_test_data["files"]["test/accounts.2.json"]),
-        ]
-    )
-
-    assert await fs._du("/nested") == sum(
-        [
-            len(all_test_data["text_files"]["nested/file1"]),
-            len(all_test_data["text_files"]["nested/file2"]),
-            len(all_test_data["text_files"]["nested/nested2/file1"]),
-            len(all_test_data["text_files"]["nested/nested2/file2"]),
-        ]
-    )
-    assert await fs._du("/file.dat") == len(all_test_data["glob_files"]["file.dat"])
-
-    assert await fs._du("/emptydir") == 0
 
 
 def test_glob(sample_fs):
@@ -293,38 +173,6 @@ def test_glob(sample_fs):
         "/nested/nested2/file2",
     ]
     assert fs.glob("/*/*.json") == ["/test/accounts.1.json", "/test/accounts.2.json"]
-
-
-@pytest.mark.asyncio(loop_scope="module")
-async def test_async_glob(sample_afs):
-    fs = sample_afs
-    fn = "/nested/file1"
-    assert fn not in await fs._glob("/")
-    assert fn not in await fs._glob("/*")
-    assert fn not in await fs._glob("/nested")
-    assert fn in await fs._glob("/nested/*")
-    assert fn in await fs._glob("/nested/file*")
-    assert fn in await fs._glob("/*/*")
-    nesteds = await fs._glob("/nested/*")
-    alls = await fs._find("/")
-    assert all(any(p.startswith(f + "/") or p == f for p in alls) for f in nesteds)
-    assert ["/nested/nested2"] == await fs._glob("/nested/nested2")
-    out = await fs._glob("/nested/nested2/*")
-    assert {"/nested/nested2/file1", "/nested/nested2/file2"} == set(out)
-
-    assert await fs._glob("/nested/*") == [
-        "/nested/file1",
-        "/nested/file2",
-        "/nested/nested2",
-    ]
-    assert await fs._glob("/nested/nested2/*") == [
-        "/nested/nested2/file1",
-        "/nested/nested2/file2",
-    ]
-    assert await fs._glob("/*/*.json") == [
-        "/test/accounts.1.json",
-        "/test/accounts.2.json",
-    ]
 
 
 def test_seek(sample_fs):
@@ -504,21 +352,6 @@ def test_cat(sample_fs, all_test_data):
         assert read == data
 
 
-@pytest.mark.asyncio(loop_scope="module")
-async def test_async_cat(sample_afs, all_test_data):
-    fs = sample_afs
-    all_items = chain.from_iterable(
-        [
-            all_test_data["files"].items(),
-            all_test_data["csv_files"].items(),
-            all_test_data["text_files"].items(),
-        ]
-    )
-    for k, data in all_items:
-        read = await fs._cat(f"/{k}")
-        assert read == data
-
-
 def test_read_block(sample_fs, all_test_data):
     fs = sample_fs
     path = "csv/2014-01-01.csv"
@@ -594,16 +427,6 @@ def test_shallow_find(sample_fs):
     ls_output = sample_fs.ls(path, detail=False)
     assert sorted(ls_output + [path]) == sample_fs.find(path, maxdepth=1, withdirs=True)
     assert sorted(ls_output) == sample_fs.glob("/*")
-
-
-@pytest.mark.asyncio(loop_scope="module")
-async def test_async_shallow_find(sample_afs):
-    path = "/"
-    ls_output = await sample_afs._ls(path, detail=False)
-    assert sorted(ls_output + [path]) == await sample_afs._find(
-        path, maxdepth=1, withdirs=True
-    )
-    assert sorted(ls_output) == await sample_afs._glob("/*")
 
 
 def test_ls_with_expand(sample_fs):

@@ -1,4 +1,3 @@
-import asyncio
 import datetime
 import io
 import time
@@ -9,6 +8,11 @@ import pytest
 
 # Test data is now provided via fixtures in conftest.py
 
+# Most filesystem operations are only tested through the sync API: it runs the
+# same coroutines as the async one. The files returned by "open" and "open_async"
+# are distinct classes, their behavior is tested for both.
+pytestmark = pytest.mark.live
+
 
 def test_touch(temp_fs):
     fs = temp_fs
@@ -17,29 +21,12 @@ def test_touch(temp_fs):
     assert fs.exists("/newfile")
 
 
-@pytest.mark.asyncio(loop_scope="function")
-async def test_async_touch(temp_afs):
-    fs = temp_afs
-    assert not await fs._exists("/newfile")
-    await fs._touch("/newfile")
-    assert await fs._exists("/newfile")
-
-
 def test_touch_existing_truncate(temp_fs):
     fs = temp_fs
     fs.pipe("/file", b"some content")
     fs.touch("/file", truncate=True)
     assert fs.cat("/file") == b""
     assert fs.info("/file")["size"] == 0
-
-
-@pytest.mark.asyncio(loop_scope="function")
-async def test_async_touch_existing_truncate(temp_afs):
-    fs = temp_afs
-    await fs._pipe("/file", b"some content")
-    await fs._touch("/file", truncate=True)
-    assert await fs._cat("/file") == b""
-    assert (await fs._info("/file"))["size"] == 0
 
 
 def test_touch_existing_no_truncate(temp_fs):
@@ -53,31 +40,11 @@ def test_touch_existing_no_truncate(temp_fs):
     assert fs.info("/file")["mtime"] > mtime
 
 
-@pytest.mark.asyncio(loop_scope="function")
-async def test_async_touch_existing_no_truncate(temp_afs):
-    fs = temp_afs
-    await fs._pipe("/file", b"some content")
-    mtime = (await fs._info("/file"))["mtime"]
-    # the modification time has a precision of one second
-    await asyncio.sleep(2)
-    await fs._touch("/file", truncate=False)
-    assert await fs._cat("/file") == b"some content"
-    assert (await fs._info("/file"))["mtime"] > mtime
-
-
 def test_touch_new_no_truncate(temp_fs):
     fs = temp_fs
     assert not fs.exists("/newfile")
     fs.touch("/newfile", truncate=False)
     assert fs.cat("/newfile") == b""
-
-
-@pytest.mark.asyncio(loop_scope="function")
-async def test_async_touch_new_no_truncate(temp_afs):
-    fs = temp_afs
-    assert not await fs._exists("/newfile")
-    await fs._touch("/newfile", truncate=False)
-    assert await fs._cat("/newfile") == b""
 
 
 def test_touch_top_level_path_without_slash(fs):
@@ -94,18 +61,6 @@ def test_touch_top_level_path_without_slash(fs):
         fs.rm_file(name)
 
 
-@pytest.mark.asyncio(loop_scope="function")
-async def test_async_touch_top_level_path_without_slash(function_afs):
-    fs = function_afs
-    name = f"test-touch-root-{uuid.uuid4()}"
-    assert not await fs._exists(name)
-    try:
-        await fs._touch(name)
-        assert await fs._exists(name)
-    finally:
-        await fs._rm_file(name)
-
-
 def test_rm(temp_nested_fs):
     fs = temp_nested_fs
     assert fs.exists("/emptyfile")
@@ -118,34 +73,12 @@ def test_rm(temp_nested_fs):
     assert not fs.exists("/nested")
 
 
-@pytest.mark.asyncio(loop_scope="function")
-async def test_async_rm(temp_nested_afs):
-    fs = temp_nested_afs
-    assert await fs._exists("/emptyfile")
-    await fs._rm("/emptyfile")
-    assert not await fs._exists("/emptyfile")
-    assert await fs._exists("/nested/nested2/file1")
-    await fs._rm("/nested", recursive=True)
-    assert not await fs._exists("/nested/nested2/file1")
-    assert not await fs._exists("/nested/nested2")
-    assert not await fs._exists("/nested")
-
-
 def test_rm_file(temp_fs):
     fs = temp_fs
     fs.touch("/file1")
     assert fs.exists("/file1")
     fs.rm_file("/file1")
     assert not fs.exists("/file1")
-
-
-@pytest.mark.asyncio(loop_scope="function")
-async def test_async_rm_file(temp_afs):
-    fs = temp_afs
-    await fs._touch("/file1")
-    assert await fs._exists("/file1")
-    await fs._rm_file("/file1")
-    assert not await fs._exists("/file1")
 
 
 def test_bulk_rm(temp_fs):
@@ -156,17 +89,6 @@ def test_bulk_rm(temp_fs):
     fs.rm(files)
     for file in files:
         assert not fs.exists(file)
-
-
-@pytest.mark.asyncio(loop_scope="function")
-async def test_async_bulk_rm(temp_afs):
-    fs = temp_afs
-    files = ["/file1", "/file2", "/file3"]
-    for file in files:
-        await fs._touch(file)
-    await fs._rm(files)
-    for file in files:
-        assert not await fs._exists(file)
 
 
 def test_rmdir(temp_nested_fs):
@@ -189,27 +111,6 @@ def test_rmdir(temp_nested_fs):
     assert not fs.exists("/nested/nested2")
 
 
-@pytest.mark.asyncio(loop_scope="function")
-async def test_async_rmdir(temp_nested_afs):
-    fs = temp_nested_afs
-    assert await fs._exists("/emptyfile")
-    with pytest.raises(FileNotFoundError, match=r"Directory not found: .*\/emptyfile"):
-        await fs._rmdir("/emptyfile")
-
-    assert await fs._exists("/nested/nested2/file1")
-    with pytest.raises(OSError, match=r"Directory not empty: .*\/nested"):
-        await fs._rmdir("/nested/nested2")
-
-    assert not await fs._exists("/unknwon")
-    with pytest.raises(FileNotFoundError):
-        await fs._rmdir("/unknwon")
-    await fs._rm("/nested/nested2/file1")
-    await fs._rm("/nested/nested2/file2")
-
-    await fs._rmdir("/nested/nested2")
-    assert not await fs._exists("/nested/nested2")
-
-
 def test_mkdir(temp_fs):
     fs = temp_fs
     assert not fs.exists("/newdir")
@@ -226,23 +127,6 @@ def test_mkdir(temp_fs):
     assert fs.exists(nested_path)
 
 
-@pytest.mark.asyncio(loop_scope="function")
-async def test_async_mkdir(temp_afs):
-    fs = temp_afs
-    assert not await fs._exists("/newdir")
-    await fs._mkdir("/newdir")
-    assert await fs._exists("/newdir")
-    assert "/newdir" in await fs._ls("/", detail=False)
-    nested_path = "/newdir/nested/subnested"
-    assert not await fs._exists("/newdir/nested/")
-    with pytest.raises(
-        FileNotFoundError, match=r"Parent directory does not exists: .*\/newdir\/nested"
-    ):
-        await fs._mkdir(nested_path, create_parents=False)
-    await fs._mkdir(nested_path, create_parents=True)
-    assert await fs._exists(nested_path)
-
-
 def test_mkdir_top_level_path_without_slash(fs):
     # regression test for https://github.com/acsone/msgraphfs/pull/11:
     # creating a directory directly at the root of the drive (i.e. a path
@@ -255,18 +139,6 @@ def test_mkdir_top_level_path_without_slash(fs):
         assert fs.exists(name)
     finally:
         fs.rm(name, recursive=True)
-
-
-@pytest.mark.asyncio(loop_scope="function")
-async def test_async_mkdir_top_level_path_without_slash(function_afs):
-    fs = function_afs
-    name = f"test-mkdir-root-{uuid.uuid4()}"
-    assert not await fs._exists(name)
-    try:
-        await fs._mkdir(name)
-        assert await fs._exists(name)
-    finally:
-        await fs._rm(name, recursive=True)
 
 
 def test_makedirs(temp_fs):
@@ -282,22 +154,6 @@ def test_makedirs(temp_fs):
 
     with pytest.raises(FileExistsError, match=r"Directory already exists: .*\/newdir"):
         fs.makedirs("/newdir")
-
-
-@pytest.mark.asyncio(loop_scope="function")
-async def test_async_makedirs(temp_afs):
-    fs = temp_afs
-    assert not await fs._exists("/newdir")
-    await fs._makedirs("/newdir")
-    assert await fs._exists("/newdir")
-    assert "/newdir" in await fs._ls("/", detail=False)
-    nested_path = "/newdir/nested/subnested"
-    assert not await fs._exists("/newdir/nested/")
-    await fs._makedirs(nested_path)
-    assert await fs._exists(nested_path)
-
-    with pytest.raises(FileExistsError, match=r"Directory already exists: .*\/newdir"):
-        await fs._makedirs("/newdir")
 
 
 def test_copy(temp_fs):
@@ -340,7 +196,7 @@ def test_get_item_id_from_file_handler(temp_fs):
         assert isinstance(item_id, str)
 
 
-@pytest.mark.asyncio(loop_scope="function")
+@pytest.mark.asyncio(loop_scope="module")
 async def test_async_get_item_id_from_file_handler(temp_afs):
     fs = temp_afs
     async with await fs._open_async("/file1.txt", "wb") as f:
@@ -357,30 +213,6 @@ async def test_async_get_item_id_from_file_handler(temp_afs):
         assert isinstance(item_id, str)
 
 
-@pytest.mark.asyncio(loop_scope="function")
-async def test_async_copy(temp_afs):
-    fs = temp_afs
-    await fs._pipe_file("/file1.txt", b"hello world")
-    await fs._copy("/file1.txt", "/file2.txt")
-    assert await fs._cat("/file1.txt") == await fs._cat("/file2.txt")
-
-
-@pytest.mark.asyncio(loop_scope="function")
-async def test_async_copy_to_top_level_path_without_slash(function_afs):
-    fs = function_afs
-    src = f"test-copy-src-{uuid.uuid4()}"
-    dest = f"test-copy-dest-{uuid.uuid4()}"
-    await fs._pipe_file(src, b"hello world")
-    try:
-        await fs._copy(src, dest)
-        assert await fs._exists(dest)
-        assert await fs._cat(dest) == b"hello world"
-    finally:
-        await fs._rm_file(src)
-        if await fs._exists(dest):
-            await fs._rm_file(dest)
-
-
 def test_copy_recursive(temp_fs):
     fs = temp_fs
     fs.makedirs("/orig/nested")
@@ -389,17 +221,6 @@ def test_copy_recursive(temp_fs):
     assert fs.exists("/dest")
     assert fs.exists("/dest/nested")
     assert fs.exists("/dest/nested/file1.txt")
-
-
-@pytest.mark.asyncio(loop_scope="function")
-async def test_async_copy_recursive(temp_afs):
-    fs = temp_afs
-    await fs._makedirs("/orig/nested")
-    await fs._touch("/orig/nested/file1.txt")
-    await fs._copy("/orig", "/dest", recursive=True)
-    assert await fs._exists("/dest")
-    assert await fs._exists("/dest/nested")
-    assert await fs._exists("/dest/nested/file1.txt")
 
 
 def test_move(temp_fs):
@@ -433,40 +254,6 @@ def test_move_to_top_level_path_without_slash(fs):
             fs.rm_file(dest)
 
 
-@pytest.mark.asyncio(loop_scope="function")
-async def test_async_move(temp_afs):
-    fs = temp_afs
-    await fs._pipe_file("/file1.txt", b"hello world")
-    await fs._move("/file1.txt", "/file2.txt")
-    assert not await fs._exists("/file1.txt")
-    assert await fs._exists("/file2.txt")
-    assert await fs._cat("/file2.txt") == b"hello world"
-
-    await fs._makedirs("/orig/nested")
-    await fs._move("file2.txt", "/orig/nested/")
-    assert not await fs._exists("/file2.txt")
-    assert await fs._exists("/orig/nested/file2.txt")
-    assert await fs._cat("/orig/nested/file2.txt") == b"hello world"
-
-
-@pytest.mark.asyncio(loop_scope="function")
-async def test_async_move_to_top_level_path_without_slash(function_afs):
-    fs = function_afs
-    src = f"test-move-src-{uuid.uuid4()}"
-    dest = f"test-move-dest-{uuid.uuid4()}"
-    await fs._pipe_file(src, b"hello world")
-    try:
-        await fs._mv(src, dest)
-        assert not await fs._exists(src)
-        assert await fs._exists(dest)
-        assert await fs._cat(dest) == b"hello world"
-    finally:
-        if await fs._exists(src):
-            await fs._rm_file(src)
-        if await fs._exists(dest):
-            await fs._rm_file(dest)
-
-
 def test_read_block(temp_fs, all_test_data):
     fs = temp_fs
     data = all_test_data["files"]["test/accounts.1.json"]
@@ -489,7 +276,7 @@ def test_write_small(temp_fs):
     assert fs.cat("/test.csv") == b"hello world"
 
 
-@pytest.mark.asyncio(loop_scope="function")
+@pytest.mark.asyncio(loop_scope="module")
 async def test_async_write_small(temp_afs):
     fs = temp_afs
     async with await fs._open_async("/test.csv", "wb") as f:
@@ -508,7 +295,7 @@ def test_write_large(temp_fs):
     assert fs.cat(path) == payload
 
 
-@pytest.mark.asyncio(loop_scope="function")
+@pytest.mark.asyncio(loop_scope="module")
 async def test_async_write_large(temp_afs):
     fs = temp_afs
     mb = 2**20
@@ -531,9 +318,9 @@ def test_write_small_top_level_path_without_slash(fs):
         fs.rm_file(name)
 
 
-@pytest.mark.asyncio(loop_scope="function")
-async def test_async_write_small_top_level_path_without_slash(function_afs):
-    fs = function_afs
+@pytest.mark.asyncio(loop_scope="module")
+async def test_async_write_small_top_level_path_without_slash(afs):
+    fs = afs
     name = f"test-write-root-{uuid.uuid4()}"
     payload = b"hello world"
     try:
@@ -557,9 +344,9 @@ def test_write_large_top_level_path_without_slash(fs):
         fs.rm_file(name)
 
 
-@pytest.mark.asyncio(loop_scope="function")
-async def test_async_write_large_top_level_path_without_slash(function_afs):
-    fs = function_afs
+@pytest.mark.asyncio(loop_scope="module")
+async def test_async_write_large_top_level_path_without_slash(afs):
+    fs = afs
     name = f"test-write-large-root-{uuid.uuid4()}"
     mb = 2**20
     payload = b"0" * mb
@@ -591,7 +378,7 @@ def test_write_blocks(temp_fs):
     assert fs.du(path) == content_size
 
 
-@pytest.mark.asyncio(loop_scope="function")
+@pytest.mark.asyncio(loop_scope="module")
 async def test_async_write_blocks(temp_afs):
     fs = temp_afs
     mb = 2**20
@@ -617,7 +404,7 @@ def test_open_no_write(temp_fs):
     assert fs.cat("/test.csv") == b""
 
 
-@pytest.mark.asyncio(loop_scope="function")
+@pytest.mark.asyncio(loop_scope="module")
 async def test_async_open_no_write(temp_afs):
     fs = temp_afs
     async with await fs._open_async("/test.csv", "wb") as f:
@@ -666,7 +453,7 @@ def test_append(temp_nested_fs, all_test_data):
     assert fs.cat(bigfile) == bigfile_content + b"extra" + bigfile_content_b
 
 
-@pytest.mark.asyncio(loop_scope="function")
+@pytest.mark.asyncio(loop_scope="module")
 async def test_async_append(temp_nested_afs, all_test_data):
     fs = temp_nested_afs
     data = all_test_data["text_files"]["nested/file1"]
@@ -720,7 +507,7 @@ def test_write_array(temp_fs):
         assert out == b"A" * 1000
 
 
-@pytest.mark.asyncio(loop_scope="function")
+@pytest.mark.asyncio(loop_scope="module")
 async def test_async_write_array(temp_afs):
     path = "/test.dat"
 
@@ -771,31 +558,11 @@ def test_modified(temp_fs):
     assert isinstance(modified, datetime.datetime)
 
 
-@pytest.mark.asyncio(loop_scope="function")
-async def test_async_modified(temp_afs):
-    fs = temp_afs
-    path = "/test.csv"
-    await fs._touch(path)
-    modified = await fs._modified(path)
-    assert modified is not None
-    assert isinstance(modified, datetime.datetime)
-
-
 def test_created(temp_fs):
     fs = temp_fs
     path = "/test.csv"
     fs.touch(path)
     created = fs.created(path)
-    assert created is not None
-    assert isinstance(created, datetime.datetime)
-
-
-@pytest.mark.asyncio(loop_scope="function")
-async def test_async_created(temp_afs):
-    fs = temp_afs
-    path = "/test.csv"
-    await fs._touch(path)
-    created = await fs._created(path)
     assert created is not None
     assert isinstance(created, datetime.datetime)
 
@@ -810,19 +577,6 @@ def test_cat_ranges(temp_fs):
     assert temp_fs.cat_file(path, end=5) == data[:5]
     assert temp_fs.cat_file(path, start=1, end=-1) == data[1:-1]
     assert temp_fs.cat_file(path, start=-5) == data[-5:]
-
-
-@pytest.mark.asyncio(loop_scope="function")
-async def test_async_cat_ranges(temp_afs):
-    data = b"a string to select from"
-    path = "/parts"
-    await temp_afs._pipe_file(path, data)
-
-    assert await temp_afs._cat_file(path) == data
-    assert await temp_afs._cat_file(path, start=5) == data[5:]
-    assert await temp_afs._cat_file(path, end=5) == data[:5]
-    assert await temp_afs._cat_file(path, start=1, end=-1) == data[1:-1]
-    assert await temp_afs._cat_file(path, start=-5) == data[-5:]
 
 
 def test_default_rm_no_trash(temp_fs):
@@ -880,17 +634,6 @@ def test_set_properties(temp_fs):
     fs.set_properties(path, properties)
     item = fs.info(path)
     assert "My Description" in item["item_info"].get("description")
-
-
-@pytest.mark.asyncio(loop_scope="function")
-async def test_async_set_properties(temp_afs):
-    fs = temp_afs
-    path = "/test.csv"
-    await fs._touch(path)
-    properties = {"_ExtendedDescription": "My other Description"}
-    await fs._set_properties(path, properties)
-    item = await fs._info(path)
-    assert "My other Description" in item["item_info"].get("description")
 
 
 def test_write_name_needing_encoding(temp_encoded_fs, name_clash):
@@ -960,3 +703,58 @@ def test_copy_move_name_needing_encoding(temp_encoded_fs, name_clash):
     assert fs.cat_file(f"/{decoy}") == b"decoy"
     assert fs.cat_file(f"/{decoy}.copy") == b"decoy"
     assert fs.cat_file(f"/{victim}") == b"victim"
+
+
+@pytest.mark.asyncio(loop_scope="module")
+async def test_async_operations(temp_afs):
+    """Smoke test of the coroutines awaited directly by an async filesystem.
+
+    The details of each operation are covered by the sync tests.
+    """
+    fs = temp_afs
+    content = b"hello world"
+
+    await fs._makedirs("/dir/nested")
+    await fs._mkdir("/empty")
+    await fs._touch("/dir/new.txt")
+    await fs._pipe_file("/dir/nested/file.txt", content)
+
+    # read
+    assert await fs._exists("/dir/new.txt")
+    assert not await fs._exists("/unknown")
+    assert await fs._isdir("/dir")
+    assert await fs._isfile("/dir/new.txt")
+    assert (await fs._info("/dir/nested/file.txt"))["size"] == len(content)
+    assert await fs._ls("/dir", detail=False) == ["/dir/nested", "/dir/new.txt"]
+    assert await fs._find("/dir") == ["/dir/nested/file.txt", "/dir/new.txt"]
+    assert await fs._glob("/dir/*.txt") == ["/dir/new.txt"]
+    assert await fs._du("/dir") == len(content)
+    assert await fs._cat("/dir/nested/file.txt") == content
+    assert await fs._cat_file("/dir/nested/file.txt", start=1, end=-1) == content[1:-1]
+    assert isinstance(await fs._created("/dir/new.txt"), datetime.datetime)
+    assert isinstance(await fs._modified("/dir/new.txt"), datetime.datetime)
+    assert await fs.fs._checksum(fs._join("/dir")) is not None
+
+    # update
+    await fs._touch("/dir/nested/file.txt", truncate=False)
+    assert await fs._cat("/dir/nested/file.txt") == content
+    await fs._set_properties("/dir/new.txt", {"_ExtendedDescription": "My Description"})
+    info = await fs._info("/dir/new.txt")
+    assert "My Description" in info["item_info"].get("description")
+
+    # copy and move
+    await fs._copy("/dir", "/copy", recursive=True)
+    assert await fs._cat("/copy/nested/file.txt") == content
+    await fs._move("/copy/nested/file.txt", "/moved.txt")
+    assert not await fs._exists("/copy/nested/file.txt")
+    assert await fs._cat("/moved.txt") == content
+
+    # remove
+    await fs._rm_file("/moved.txt")
+    assert not await fs._exists("/moved.txt")
+    with pytest.raises(OSError, match="Directory not empty"):
+        await fs._rmdir("/dir")
+    await fs._rmdir("/empty")
+    assert not await fs._exists("/empty")
+    await fs._rm(["/dir", "/copy"], recursive=True)
+    assert await fs._ls("/", detail=False) == []
