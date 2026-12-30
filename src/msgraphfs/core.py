@@ -16,6 +16,7 @@ from fsspec.asyn import (
     AbstractBufferedFile,
     AsyncFileSystem,
     FSTimeoutError,
+    _run_coros_in_chunks,
     sync,
     sync_wrapper,
 )
@@ -41,6 +42,14 @@ DEFAULT_USER_AGENT = f"ISV|ACSONE|msgraphfs/{__version__}"
 
 
 _logger = logging.getLogger(__name__)
+
+# Number of requests sent at the same time by an operation on several items, if
+# the filesystem has no batch_size. More requests would mainly be throttled.
+DEFAULT_CONCURRENCY = 8
+
+# Delays in seconds between two checks of the status of a copy
+COPY_POLL_MIN_DELAY = 0.2
+COPY_POLL_MAX_DELAY = 2.0
 
 
 def get_running_loop():
@@ -172,6 +181,36 @@ def parse_msgraph_url(url_path):  # noqa: C901
             return site_name, path_parts[0], "/"
         else:
             return site_name, path_parts[0], "/" + "/".join(path_parts[1:])
+
+
+def have_nested_paths(paths: list[str]) -> bool:
+    """Check if a path is given twice or is inside another one.
+
+    The names are not case sensitive on SharePoint.
+    """
+    keys = [path.strip("/").lower() for path in paths]
+    unique_keys = set(keys)
+    if len(unique_keys) != len(keys):
+        return True
+    for key in unique_keys:
+        while key:
+            key = split_parent_child(key)[0]
+            if key in unique_keys:
+                return True
+    return False
+
+
+async def gather_in_order(*coros):
+    """Run coroutines at the same time and return their results.
+
+    If several of them fail, the error of the first one given is raised,
+    as if they were awaited one after the other.
+    """
+    results = await asyncio.gather(*coros, return_exceptions=True)
+    for result in results:
+        if isinstance(result, BaseException):
+            raise result
+    return results
 
 
 def wrap_http_not_found_exceptions(func):
@@ -558,6 +597,19 @@ class AbstractMSGraphFS(AsyncFileSystem):
 
     get_item_id = sync_wrapper(_get_item_id)
 
+    async def _run_all(self, coros: list, batch_size: int | None = None) -> list:
+        """Run coroutines with a limited concurrency.
+
+        Returns the results and the exceptions in the order of the
+        coroutines.
+        """
+        return await _run_coros_in_chunks(
+            coros,
+            batch_size=batch_size or self.batch_size or DEFAULT_CONCURRENCY,
+            return_exceptions=True,
+            nofiles=True,
+        )
+
     async def _get_item(
         self, path: str, select: str, item_id: str | None = None
     ) -> dict:
@@ -749,13 +801,15 @@ class AbstractMSGraphFS(AsyncFileSystem):
             status of the copy operation from a different process or machine (for exemple, in
             a web application).
         """
-        source_item_id = await self._get_item_id(path1, throw_on_missing=True)
+        path2 = self._strip_protocol(path2)
+        parent_path, _file_name = split_parent_child(path2)
+        source_item_id, item_reference = await gather_in_order(
+            self._get_item_id(path1, throw_on_missing=True),
+            self._get_item_reference(parent_path),
+        )
         url = await self._path_to_url_async(
             path1, item_id=source_item_id, action="copy"
         )
-        path2 = self._strip_protocol(path2)
-        parent_path, _file_name = split_parent_child(path2)
-        item_reference = await self._get_item_reference(parent_path)
         json = {
             "parentReference": item_reference,
             "name": _file_name,
@@ -765,13 +819,15 @@ class AbstractMSGraphFS(AsyncFileSystem):
         status_url = headers.get("Location")
         if not wait_completion:
             return status_url
+        delay = COPY_POLL_MIN_DELAY
         while True:
             status = await self._get_copy_status(status_url)
             if status["status"] == "completed":
                 break
             if status["status"] == "failed":
                 raise RuntimeError("Copy operation failed")
-            await asyncio.sleep(1)
+            await asyncio.sleep(delay)
+            delay = min(delay * 1.5, COPY_POLL_MAX_DELAY)
 
     async def __delete_item(self, path: str, item_id: str | None = None, **kwargs):
         item_id = item_id or await self._get_item_id(path, throw_on_missing=True)
@@ -833,6 +889,7 @@ class AbstractMSGraphFS(AsyncFileSystem):
         detail: bool = True,
         item_id: str | None = None,
         expand: str | None = None,
+        is_directory: bool = False,
         **kwargs,
     ) -> list[dict | str]:
         """List files in the given path.
@@ -853,6 +910,9 @@ class AbstractMSGraphFS(AsyncFileSystem):
             https://docs.microsoft.com/en-us/graph/api/resources/driveitem?view=graph-rest-1.0
             For example, if you want to expand the properties to include the thumbnails,
             you can pass "thumbnails" as the value of the expand parameter.
+        is_directory: bool
+            True if the path is known to be a directory. It avoids to check if
+            it's a file when nothing is listed.
         kwargs: may have additional backend-specific options, such as version
             information
         """
@@ -881,7 +941,7 @@ class AbstractMSGraphFS(AsyncFileSystem):
                 and "getChildrenOnNonFolder" not in e.response.text
             ):
                 raise e
-        if not items:
+        if not items and not is_directory:
             # maybe the path is a file
             try:
                 item = await self._info(path, expand=expand, **kwargs)
@@ -893,6 +953,76 @@ class AbstractMSGraphFS(AsyncFileSystem):
             return [self._drive_item_info_to_fsspec_info(item) for item in items]
         else:
             return [self._get_path(item) for item in items]
+
+    async def _find(  # noqa: C901
+        self, path, maxdepth=None, withdirs=False, **kwargs
+    ):
+        """List all files below path.
+
+        Same result as the fsspec implementation, but the directories of
+        a same level are listed at the same time instead of one by one.
+        """
+        if maxdepth is not None and maxdepth < 1:
+            raise ValueError("maxdepth must be at least 1")
+        path = self._strip_protocol(path)
+        detail = kwargs.pop("detail", False)
+        on_error = kwargs.pop("on_error", "omit")
+        batch_size = kwargs.pop("batch_size", None)
+        out = {}
+        if withdirs and path != "":
+            # needed for posix glob compliance
+            try:
+                info = await self._info(path)
+                if info["type"] == "directory":
+                    out[path] = info
+            except FileNotFoundError:
+                pass
+
+        directories = [path]
+        depth = 0
+        while directories and (maxdepth is None or depth < maxdepth):
+            listings = await self._run_all(
+                [
+                    self._ls(directory, detail=True, is_directory=depth > 0, **kwargs)
+                    for directory in directories
+                ],
+                batch_size=batch_size,
+            )
+            subdirectories = []
+            for directory, listing in zip(directories, listings, strict=True):
+                if isinstance(listing, OSError):
+                    # as in fsspec, on_error only applies to the given path
+                    if depth == 0 and on_error == "raise":
+                        raise listing
+                    if depth == 0 and callable(on_error):
+                        on_error(listing)
+                    continue
+                if isinstance(listing, BaseException):
+                    raise listing
+                for info in listing:
+                    name = info["name"].rstrip("/")
+                    if info["type"] == "directory" and name != directory:
+                        subdirectories.append(name)
+                        if not withdirs:
+                            continue
+                    out[info["name"]] = info
+            directories = subdirectories
+            depth += 1
+
+        if not out and await self._isfile(path):
+            out[path] = {}
+        if detail:
+            return {name: out[name] for name in sorted(out)}
+        return sorted(out)
+
+    async def _du(self, path, total=True, maxdepth=None, **kwargs):
+        # the size is already given by the listings
+        found = await self._find(path, maxdepth=maxdepth, detail=True, **kwargs)
+        sizes = {
+            name: (info or await self._info(name))["size"]
+            for name, info in found.items()
+        }
+        return sum(sizes.values()) if total else sizes
 
     async def _cat_file(
         self,
@@ -1058,31 +1188,58 @@ class AbstractMSGraphFS(AsyncFileSystem):
     rmdir = sync_wrapper(_rmdir)  # not into the list of async methods to auto wrap
 
     async def _rm(self, path, recursive=False, batch_size=None, **kwargs):
-        paths = path
-        if not isinstance(paths, list):
-            paths = [path]
-        for path in paths:
-            item = await self._get_item(path, "id,folder")
-            if (
-                not recursive
-                and item.get("folder") is not None
-                and not await self._is_empty_directory(path, item["id"])
-            ):
-                raise OSError(f"Directory not empty: {path}")
-            await self.__delete_item(path, item_id=item["id"], **kwargs)
+        paths = path if isinstance(path, list) else [path]
+        if have_nested_paths([self._strip_protocol(p) for p in paths]):
+            # the result depends on the order: e.g. a file, then its directory
+            groups = [[p] for p in paths]
+        else:
+            groups = [paths]
+        for group in groups:
+            # nothing is deleted if one of the items can't be
+            items = await self._run_all(
+                [self._get_item_to_rm(p, recursive) for p in group],
+                batch_size=batch_size,
+            )
+            for item in items:
+                if isinstance(item, BaseException):
+                    raise item
+            results = await self._run_all(
+                [
+                    self.__delete_item(p, item_id=item["id"], **kwargs)
+                    for p, item in zip(group, items, strict=True)
+                ],
+                batch_size=batch_size,
+            )
+            for result in results:
+                if isinstance(result, BaseException):
+                    raise result
+
+    async def _get_item_to_rm(self, path: str, recursive: bool) -> dict:
+        """Get the item to delete, after checking that it can be."""
+        item = await self._get_item(path, "id,folder")
+        if (
+            not recursive
+            and item.get("folder") is not None
+            and not await self._is_empty_directory(path, item["id"])
+        ):
+            raise OSError(f"Directory not empty: {path}")
+        return item
 
     async def _mv(self, path1, path2, **kwargs):
-        source_item_id = await self._get_item_id(path1, throw_on_missing=True)
-        url = await self._path_to_url_async(path1, item_id=source_item_id)
         path2 = self._strip_protocol(path2)
-        destination_item_id = await self._get_item_id(path2)
-        item_reference = None
-        name = None
+        parent_path, name = split_parent_child(path2)
+        source_item_id, destination_item_id, item_reference = await gather_in_order(
+            self._get_item_id(path1, throw_on_missing=True),
+            self._get_item_id(path2),
+            self._get_item_reference(parent_path),
+        )
+        url = await self._path_to_url_async(path1, item_id=source_item_id)
         if destination_item_id:
-            item_reference = await self._get_item_reference(path2)
-        else:
-            parent_path, name = split_parent_child(path2)
-            item_reference = await self._get_item_reference(parent_path)
+            # move into the existing directory, with the same name
+            name = None
+            item_reference = await self._get_item_reference(
+                path2, item_id=destination_item_id
+            )
         json = {
             "parentReference": item_reference,
         }
@@ -1232,10 +1389,10 @@ class AbstractMSGraphFS(AsyncFileSystem):
         """
         info = await self._info(path, refresh=refresh)
 
-        if info["type"] != "directory":
-            return int(info["ETag"].strip('"').split("-")[0], 16)
-        else:
-            return int(tokenize(info), 16)
+        # The cTag only changes with the content of the file. It's not returned
+        # for a directory
+        tag = info["item_info"].get("cTag") if info["type"] == "file" else None
+        return int(tokenize(tag or info), 16)
 
     checksum = sync_wrapper(_checksum)
 

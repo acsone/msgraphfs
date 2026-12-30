@@ -10,13 +10,17 @@ from urllib.parse import unquote
 
 import httpx
 import pytest
+from fsspec.asyn import AsyncFileSystem, sync
 
 from msgraphfs import MSGDriveFS
+from msgraphfs.core import DEFAULT_CONCURRENCY, have_nested_paths
 
 DRIVE = "/v1.0/drives/D"
 UPLOAD_URL = "https://graph.microsoft.com/upload"
 CONTENT = b"0123456789"
 MB = 2**20
+FOLDER = {"childCount": 0}
+FILE = {"mimeType": "text/plain"}
 
 
 class FakeGraph:
@@ -25,10 +29,10 @@ class FakeGraph:
     def __init__(self):
         self.requests = []
         self.items = {
-            "": {"id": "ROOT", "folder": {}},
-            "/dir": {"id": "DIR", "folder": {}},
-            "/dir/sub": {"id": "SUB", "folder": {}},
-            "/dir/file": {"id": "FILE", "file": {}, "size": len(CONTENT)},
+            "": {"id": "ROOT", "folder": FOLDER},
+            "/dir": {"id": "DIR", "folder": FOLDER},
+            "/dir/sub": {"id": "SUB", "folder": FOLDER},
+            "/dir/file": {"id": "FILE", "file": FILE, "size": len(CONTENT)},
         }
         self.status = None
 
@@ -189,7 +193,7 @@ def test_open_append(graph, open_and_run):
 def test_item_id_of_new_empty_file(graph, fs):
     with fs.open("/dir/new", "wb") as f:
         assert f.get_item_id() is None
-    graph.items["/dir/new"] = {"id": "NEW", "file": {}}
+    graph.items["/dir/new"] = {"id": "NEW", "file": FILE}
     # touch doesn't return the item: it's looked up again
     assert f.get_item_id() == "NEW"
 
@@ -263,6 +267,188 @@ def test_rm_refused(graph, fs, method, path, error):
     with pytest.raises(error):
         getattr(fs, method)(path)
     assert not [r for r in graph.requests if r.endswith("permanentDelete")]
+
+
+class ConcurrentGraph(FakeGraph):
+    """Record the greatest number of requests processed at the same time."""
+
+    def __init__(self):
+        super().__init__()
+        self.running = self.max_running = 0
+
+    async def handle(self, request):
+        self.running += 1
+        self.max_running = max(self.max_running, self.running)
+        await asyncio.sleep(0.01)
+        self.running -= 1
+        return self(request)
+
+
+@pytest.fixture
+def concurrent_graph():
+    return ConcurrentGraph()
+
+
+@pytest.fixture
+def concurrent_fs(concurrent_graph):
+    return make_fs(concurrent_graph.handle)
+
+
+def deleted(graph):
+    return [r for r in graph.requests if r.endswith("/permanentDelete")]
+
+
+def add_files(graph, count):
+    paths = [f"/dir/f{i}" for i in range(count)]
+    graph.items.update({p: {"id": p[5:], "file": FILE} for p in paths})
+    return paths
+
+
+def test_rm_many_files(concurrent_graph, concurrent_fs):
+    paths = add_files(concurrent_graph, 20)
+    concurrent_fs.rm(paths)
+    assert len(concurrent_graph.requests) == 40
+    assert len(deleted(concurrent_graph)) == 20
+    assert concurrent_graph.max_running == DEFAULT_CONCURRENCY
+
+
+def test_rm_many_files_batch_size(concurrent_graph, concurrent_fs):
+    concurrent_fs.rm(add_files(concurrent_graph, 6), batch_size=2)
+    assert concurrent_graph.max_running == 2
+
+
+def test_rm_deletes_nothing_if_an_item_is_missing(concurrent_graph, concurrent_fs):
+    paths = add_files(concurrent_graph, 3)
+    with pytest.raises(FileNotFoundError):
+        concurrent_fs.rm([*paths, "/dir/unknown"])
+    assert not deleted(concurrent_graph)
+
+
+def test_rm_nested_paths_in_order(concurrent_graph, concurrent_fs):
+    concurrent_fs.rm(["/dir/file", "/dir/sub", "/dir"], recursive=True)
+    assert concurrent_graph.max_running == 1
+    assert deleted(concurrent_graph) == [
+        "POST /items/FILE/permanentDelete",
+        "POST /items/SUB/permanentDelete",
+        "POST /items/DIR/permanentDelete",
+    ]
+
+
+@pytest.mark.parametrize(
+    "paths, expected",
+    [
+        (["/a", "/b"], False),
+        (["/a", "/a-b", "/ab"], False),
+        (["/a", "/a"], True),
+        (["/a", "/A/"], True),
+        (["/a", "/a-b", "/a/b/c"], True),
+        (["/", "/a"], True),
+    ],
+)
+def test_have_nested_paths(paths, expected):
+    assert have_nested_paths(paths) is expected
+
+
+def test_mv(concurrent_graph, concurrent_fs):
+    concurrent_fs.mv("/dir/file", "/dir/new")
+    assert len(concurrent_graph.requests) == 4
+    assert concurrent_graph.requests[-1] == "PATCH /items/FILE"
+    assert concurrent_graph.max_running == 3
+
+
+def test_mv_error_of_the_source_first(concurrent_fs):
+    with pytest.raises(FileNotFoundError, match="/dir/unknown"):
+        concurrent_fs.mv("/dir/unknown", "/missing/new")
+
+
+def tree(directory, name, **facets):
+    parent = {"path": f"/drives/D/root:{directory}"}
+    return {"id": name, "name": name, "parentReference": parent, **facets}
+
+
+@pytest.fixture
+def tree_fs():
+    """/top contains 10 directories of 2 files (5 bytes each) and an empty one."""
+    requests = []
+    listings = {
+        "/top": [
+            *[tree("/top", f"d{i}", folder=FOLDER) for i in range(10)],
+            tree("/top", "empty", folder=FOLDER),
+        ],
+        "/top/empty": [],
+        **{
+            f"/top/d{i}": [tree(f"/top/d{i}", n, file=FILE, size=5) for n in "ab"]
+            for i in range(10)
+        },
+    }
+
+    running = []
+
+    async def handler(request):
+        path = unquote(request.url.raw_path.decode().split("?")[0])
+        requests.append(path)
+        running.append(1)
+        fs.max_running = max(fs.max_running, len(running))
+        await asyncio.sleep(0.01)
+        running.pop()
+        path, _, action = path.removeprefix(f"{DRIVE}/root:").partition(":")
+        if path not in listings:
+            return httpx.Response(404, json={})
+        if action:
+            return httpx.Response(200, json={"value": listings[path]})
+        parent, _, name = path.rpartition("/")
+        return httpx.Response(200, json=tree(parent, name, folder=FOLDER))
+
+    fs = make_fs(handler)
+    fs.requests = requests
+    fs.max_running = 0
+    return fs
+
+
+FILES = [f"/top/d{i}/{name}" for i in range(10) for name in "ab"]
+
+
+def test_find(tree_fs):
+    assert tree_fs.find("/top") == FILES
+    # one request per directory
+    assert len(tree_fs.requests) == 12
+    assert tree_fs.max_running == DEFAULT_CONCURRENCY
+
+
+@pytest.mark.parametrize("path", ["/top", "/top/d1", "/top/empty", "/unknown"])
+@pytest.mark.parametrize("maxdepth", [None, 1, 2])
+@pytest.mark.parametrize("withdirs", [True, False])
+@pytest.mark.parametrize("detail", [True, False])
+def test_find_same_result_as_fsspec(tree_fs, path, maxdepth, withdirs, detail):
+    kwargs = {"maxdepth": maxdepth, "withdirs": withdirs, "detail": detail}
+    expected = sync(tree_fs.loop, AsyncFileSystem._find, tree_fs, path, **kwargs)
+    result = tree_fs.find(path, **kwargs)
+    assert result == expected
+    assert list(result) == list(expected)
+
+
+def test_find_error(tree_fs):
+    with pytest.raises(FileNotFoundError):
+        tree_fs.find("/unknown", on_error="raise")
+    with pytest.raises(ValueError):
+        tree_fs.find("/top", maxdepth=0)
+
+
+def test_du(tree_fs):
+    assert tree_fs.du("/top") == 100
+    assert len(tree_fs.requests) == 12
+    assert tree_fs.du("/top", total=False) == dict.fromkeys(FILES, 5)
+
+
+def test_checksum_of_file(graph, fs):
+    item = graph.items["/dir/file"]
+    item.update(name="file", parentReference={}, cTag='"c:{1},1"', eTag='"{1},1"')
+    checksum = fs.checksum("/dir/file")
+    assert isinstance(checksum, int)
+    item["eTag"] = '"{1},2"'  # only the metadata changed
+    assert fs.checksum("/dir/file") == checksum
+    item["cTag"] = '"c:{1},2"'
+    assert fs.checksum("/dir/file") != checksum
 
 
 def test_makedirs(graph, fs):

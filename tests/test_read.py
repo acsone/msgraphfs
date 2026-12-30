@@ -110,6 +110,15 @@ def test_checksum(sample_fs):
         fs.rm("/test/accounts.3.json")
 
 
+def test_checksum_of_file(temp_fs):
+    fs = temp_fs
+    fs.pipe_file("/file.txt", b"content")
+    checksum = fs.checksum("/file.txt")
+    assert fs.checksum("/file.txt") == checksum
+    fs.pipe_file("/file.txt", b"other content")
+    assert fs.checksum("/file.txt") != checksum
+
+
 def test_isdir(sample_fs):
     fs = sample_fs
     assert fs.isdir("/test")
