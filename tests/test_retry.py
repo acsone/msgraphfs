@@ -137,6 +137,21 @@ def test_throttling_wait_capped_by_max_retry_wait(sleep):
     assert _delays(sleep) == [_throttling_wait(10)]
 
 
+def test_throttling_extended_while_waiting(fs, sleep):
+    policy = fs.retry_policy
+    policy.register_throttling(5)
+
+    async def extend_once(delay):
+        if sleep.call_count == 1:
+            policy.register_throttling(20)
+
+    sleep.side_effect = extend_once
+    with patch.object(fs.client, "request", return_value=_ok()):
+        fs.msgraph_get(URL)
+    # time doesn't pass since sleep is mocked
+    assert _delays(sleep) == [_throttling_wait(5), _throttling_wait(20)]
+
+
 def test_throttling_jitter(fs, sleep):
     retry_after = {"Retry-After": "5"}
     fs.client.request.side_effect = [
