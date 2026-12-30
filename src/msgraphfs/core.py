@@ -183,6 +183,18 @@ def parse_msgraph_url(url_path):  # noqa: C901
             return site_name, path_parts[0], "/" + "/".join(path_parts[1:])
 
 
+def check_no_parent_segment(path: str):
+    """Raise FileNotFoundError if a path contains a ".." segment.
+
+    Graph refuses them, but the HTTP client resolves them before sending the
+    request: the path would silently designate an item outside the expected
+    directory (e.g. the root of a DirFileSystem). As in the object stores, ".."
+    is a name like any other, which can't exist on SharePoint.
+    """
+    if ".." in path.split("/"):
+        raise FileNotFoundError(f"File not found: {path}")
+
+
 def iter_parents(path: str):
     """Iterate over the parents of a path without leading "/", up to the root ("")."""
     while path:
@@ -581,8 +593,8 @@ class AbstractMSGraphFS(AsyncFileSystem):
         Returns:
         str: The item ID of the file or directory if it exists, otherwise None.
         """
-        url = await self._path_to_url_async(path)
         try:
+            url = await self._path_to_url_async(path)
             response = await self._msgraph_get(url, params={"select": "id"})
             return response.json()["id"]
         except FileNotFoundError:
@@ -797,6 +809,7 @@ class AbstractMSGraphFS(AsyncFileSystem):
             a web application).
         """
         path2 = self._strip_protocol(path2)
+        check_no_parent_segment(path2)
         parent_path, _file_name = split_parent_child(path2)
         source_item_id, item_reference = await gather_in_order(
             self._get_item_id(path1, throw_on_missing=True),
@@ -1107,16 +1120,16 @@ class AbstractMSGraphFS(AsyncFileSystem):
         )
 
     async def _isfile(self, path: str) -> bool:
-        url = await self._path_to_url_async(path)
         try:
+            url = await self._path_to_url_async(path)
             response = await self._msgraph_get(url, params={"select": "file"})
         except FileNotFoundError:
             return False
         return response.json().get("file") is not None
 
     async def _isdir(self, path: str) -> bool:
-        url = await self._path_to_url_async(path)
         try:
+            url = await self._path_to_url_async(path)
             response = await self._msgraph_get(url, params={"select": "folder"})
         except FileNotFoundError:
             return False
@@ -1129,6 +1142,7 @@ class AbstractMSGraphFS(AsyncFileSystem):
 
     async def _mkdir(self, path, create_parents=True, exist_ok=False, **kwargs) -> str:
         path = self._strip_protocol(path).rstrip("/")
+        check_no_parent_segment(path)
         parent, child = split_parent_child(path)
         if create_parents:
             # If the parent is addressed by its path, Graph creates the missing
@@ -1289,6 +1303,7 @@ class AbstractMSGraphFS(AsyncFileSystem):
 
     async def _mv(self, path1, path2, **kwargs):
         path2 = self._strip_protocol(path2)
+        check_no_parent_segment(path2)
         parent_path, name = split_parent_child(path2)
         source_item_id, destination_item_id, item_reference = await gather_in_order(
             self._get_item_id(path1, throw_on_missing=True),
@@ -1376,6 +1391,7 @@ class AbstractMSGraphFS(AsyncFileSystem):
         The item ID is None if the file doesn't exist yet. The size is
         only given for the modes requiring an existing file.
         """
+        check_no_parent_segment(path)
         if "r" not in mode and "a" not in mode:
             return item_id or await self._get_item_id(path), None
         item = await self._get_item(path, "id,file,size", item_id=item_id)
@@ -2079,6 +2095,7 @@ class MSGDriveFS(AbstractMSGraphFS):
 
         action = action and f"/{action}" if action else ""
         path = self._strip_protocol(path).rstrip("/")
+        check_no_parent_segment(path)
         if path and not path.startswith("/"):
             path = "/" + path
         if path:

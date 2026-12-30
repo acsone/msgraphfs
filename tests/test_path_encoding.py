@@ -4,6 +4,7 @@ from urllib.parse import unquote
 
 import httpx
 import pytest
+from fsspec.implementations.dirfs import DirFileSystem
 
 from msgraphfs import MSGDriveFS
 from msgraphfs.core import parse_msgraph_url
@@ -96,3 +97,70 @@ def test_ls_name_round_trip():
 def test_url_keeps_hash_and_question_mark(scheme):
     assert parse_msgraph_url(scheme + "D/F/a.docx#.txt")[1:] == ("D", "/F/a.docx#.txt")
     assert parse_msgraph_url(scheme + "D/F/a?b")[1:] == ("D", "/F/a?b")
+
+
+@pytest.mark.parametrize(
+    "path", ["/box/../secret", "/../../E/root", "/box/..", "../secret"]
+)
+@pytest.mark.parametrize(
+    "operation",
+    [
+        lambda fs, path: fs.info(path),
+        lambda fs, path: fs.ls(path),
+        lambda fs, path: fs.cat_file(path),
+        lambda fs, path: fs.open(path, "rb"),
+        lambda fs, path: fs.open(path, "wb"),
+        lambda fs, path: fs.pipe_file(path, b"data"),
+        lambda fs, path: fs.touch(path),
+        lambda fs, path: fs.mkdir(path),
+        lambda fs, path: fs.makedirs(path + "/new"),
+        lambda fs, path: fs.rm(path, recursive=True),
+        lambda fs, path: fs.rm_file(path),
+        lambda fs, path: fs.rmdir(path),
+        lambda fs, path: fs.copy("/file", path),
+        lambda fs, path: fs.copy(path, "/file"),
+        lambda fs, path: fs.mv("/file", path),
+        lambda fs, path: fs.mv(path, "/file"),
+    ],
+)
+def test_parent_segment_is_not_resolved(operation, path):
+    """Graph refuses the ".." segments, but the HTTP client resolves them before."""
+    methods = []
+
+    def handler(request):
+        methods.append(request.method)
+        # only the other path of a copy or a move, and the parent directories
+        assert target_of(request).split("root:")[-1] in ("/file:", "/box:", "/root")
+        return httpx.Response(200, json={"id": "ITEM", "file": {"mimeType": "a/b"}})
+
+    with pytest.raises(FileNotFoundError):
+        operation(make_fs(handler), path)
+    assert set(methods) <= {"GET"}
+
+
+def test_parent_segment_does_not_exist():
+    fs = make_fs(None)
+    for path in ("/box/../secret", "/box/.."):
+        assert not fs.exists(path)
+        assert not fs.isfile(path)
+        assert not fs.isdir(path)
+        assert fs.find(path) == []
+
+
+def test_parent_segment_in_dirfs():
+    fs = DirFileSystem("/box", make_fs(None))
+    with pytest.raises(FileNotFoundError):
+        fs.cat_file("../secret")
+
+
+def test_dots_in_names():
+    seen = []
+
+    def handler(request):
+        seen.append(target_of(request))
+        return httpx.Response(200, content=b"")
+
+    fs = make_fs(handler)
+    for name in ("..a", "a..b", "...a", ".hidden"):
+        fs.cat_file(f"/F/{name}")
+        assert seen[-1] == f"{ROOT}{name}:/content"

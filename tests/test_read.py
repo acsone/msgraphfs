@@ -3,6 +3,7 @@ import io
 from itertools import chain
 
 import pytest
+from fsspec.implementations.dirfs import DirFileSystem
 
 # Test data is now provided via fixtures in conftest.py
 
@@ -117,6 +118,14 @@ def test_checksum_of_file(temp_fs):
     assert fs.checksum("/file.txt") == checksum
     fs.pipe_file("/file.txt", b"other content")
     assert fs.checksum("/file.txt") != checksum
+
+
+def test_parent_segment_is_not_resolved(sample_fs):
+    fs = DirFileSystem(sample_fs._join("/csv"), sample_fs.fs)
+    assert fs.exists("2014-01-01.csv")
+    assert not fs.exists("../file.dat")
+    with pytest.raises(FileNotFoundError):
+        fs.cat_file("../file.dat")
 
 
 def test_isdir(sample_fs):
