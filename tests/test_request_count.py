@@ -38,6 +38,7 @@ class FakeGraph:
         }
         self.children = [self.items["/dir/file"], self.items["/dir/sub"]]
         self.status = None
+        self.create_parents = True
 
     @staticmethod
     def item(item_id, parent, name, **facets):
@@ -75,6 +76,13 @@ class FakeGraph:
             self.children = [c for c in self.children if c["id"] != item_id]
             return httpx.Response(204)
         if path.endswith("/children"):
+            parent = path.removeprefix(f"{DRIVE}/root:").removesuffix(":/children")
+            if (
+                "/root:" in path
+                and not self.create_parents
+                and parent not in self.items
+            ):
+                return httpx.Response(404, json={})
             name = json.loads(request.content)["name"]
             return httpx.Response(201, json={"id": f"NEW-{name}"})
         return httpx.Response(201, json={"id": "NEW"})
@@ -511,13 +519,33 @@ def test_checksum_of_file(graph, fs):
     assert fs.checksum("/dir/file") != checksum
 
 
-def test_makedirs(graph, fs):
+@pytest.mark.parametrize("method", ["mkdir", "makedirs"])
+def test_mkdir(graph, fs, method):
+    getattr(fs, method)("/a/b/c")
+    assert graph.requests == ["POST /root:/a/b:/children"]
+
+
+def test_mkdir_at_the_root(graph, fs):
+    fs.mkdir("/a")
+    assert graph.requests == ["POST /root/children"]
+
+
+def test_mkdir_without_parents(graph, fs):
+    fs.mkdir("/dir/new", create_parents=False)
+    assert graph.requests == ["GET /root:/dir:", "POST /items/DIR/children"]
+    graph.requests.clear()
+    with pytest.raises(FileNotFoundError, match="Parent directory does not exists"):
+        fs.mkdir("/a/b", create_parents=False)
+    assert graph.requests == ["GET /root:/a:"]
+
+
+def test_mkdir_if_graph_does_not_create_the_parents(graph, fs):
+    graph.create_parents = False
     fs.makedirs("/a/b/c")
-    assert graph.requests == [
-        "GET /root:/a/b:",
-        "GET /root:/a:",
-        "GET /root",
-        "POST /items/ROOT/children",
+    assert [r for r in graph.requests if r.startswith("POST")] == [
+        "POST /root:/a/b:/children",
+        "POST /root:/a:/children",
+        "POST /root/children",
         "POST /items/NEW-a/children",
         "POST /items/NEW-b/children",
     ]

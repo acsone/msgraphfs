@@ -1130,16 +1130,33 @@ class AbstractMSGraphFS(AsyncFileSystem):
     async def _mkdir(self, path, create_parents=True, exist_ok=False, **kwargs) -> str:
         path = self._strip_protocol(path).rstrip("/")
         parent, child = split_parent_child(path)
+        if create_parents:
+            # If the parent is addressed by its path, Graph creates the missing
+            # directories
+            try:
+                return await self._create_directory(parent, child)
+            except FileNotFoundError:
+                # This is not documented: create them one by one if it fails
+                if not parent:
+                    raise
         parent_id = await self._get_item_id(parent)
-        if not parent_id and not create_parents:
-            raise FileNotFoundError(f"Parent directory does not exists: {parent}")
         if not parent_id:
+            if not create_parents:
+                raise FileNotFoundError(f"Parent directory does not exists: {parent}")
             parent_id = await self._mkdir(parent, create_parents=create_parents)
-        url = await self._path_to_url_async(path, item_id=parent_id, action="children")
+        return await self._create_directory(parent, child, parent_id=parent_id)
+
+    async def _create_directory(
+        self, parent: str, name: str, parent_id: str | None = None
+    ) -> str:
+        """Create a directory and return its item ID."""
+        url = await self._path_to_url_async(
+            parent, item_id=parent_id, action="children"
+        )
         response = await self._msgraph_post(
             url,
             json={
-                "name": child,
+                "name": name,
                 "folder": {},
                 "@microsoft.graph.conflictBehavior": "fail",
             },
