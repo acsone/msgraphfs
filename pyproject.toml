@@ -16,8 +16,9 @@ classifiers = [
 dynamic = ["version", "description"]
 dependencies = [
     "fsspec>=0.7.5",
-    "httpx[http2]",
-    "authlib",
+    "httpx2[http2]; python_version >= '3.11'",
+    "httpx[http2]; python_version < '3.11'",
+    "authlib>=1.8",
 ]
 requires-python = ">=3.10"
 

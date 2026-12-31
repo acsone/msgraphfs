@@ -2,11 +2,11 @@
 
 from urllib.parse import unquote
 
-import httpx
 import pytest
 from fsspec.implementations.dirfs import DirFileSystem
 
 from msgraphfs import MSGDriveFS
+from msgraphfs._httpx import httpx
 from msgraphfs.core import parse_msgraph_url
 
 NAMES = [

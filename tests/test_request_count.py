@@ -8,11 +8,11 @@ import asyncio
 import json
 from urllib.parse import unquote
 
-import httpx
 import pytest
 from fsspec.asyn import AsyncFileSystem, sync
 
 from msgraphfs import MSGDriveFS
+from msgraphfs._httpx import httpx
 from msgraphfs.core import DEFAULT_CONCURRENCY
 
 DRIVE = "/v1.0/drives/D"
