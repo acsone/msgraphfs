@@ -100,7 +100,7 @@ class TestFSSpecIntegration:
             client_secret="test_secret",
         )
         assert isinstance(fs, MSGDriveFS)
-        assert path == "TestSite/Documents/folder/file.txt"
+        assert path == "/TestSite/Documents/folder/file.txt"
 
 
 class TestBackwardCompatibility:

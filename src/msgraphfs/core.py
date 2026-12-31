@@ -419,6 +419,20 @@ class AbstractMSGraphFS(AsyncFileSystem):
         """
         raise NotImplementedError
 
+    @classmethod
+    def _strip_protocol(cls, path):
+        """Normalize a path to the form of the names returned by info() and ls().
+
+        A path always starts with "/", except the root which is "".
+        fsspec compares the given paths with the returned names (glob,
+        find, DirFileSystem...): both must have the same form.
+        """
+        path = super()._strip_protocol(path)
+        if isinstance(path, list):
+            return path
+        path = path.strip("/")
+        return "/" + path if path else ""
+
     def _get_path(self, drive_item_info: dict) -> str:
         parent_path = drive_item_info["parentReference"].get("path")
         if not parent_path:
