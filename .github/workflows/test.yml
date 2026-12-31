@@ -76,7 +76,8 @@ jobs:
       run: |
         if [ -n "$MSGRAPHFS_CLIENT_ID" ] && [ -n "$MSGRAPHFS_TENANT_ID" ] && [ -n "$MSGRAPHFS_CLIENT_SECRET" ]; then
           echo "Running live credential tests..."
-          uv run pytest tests/ -v -m "live" --tb=short -cov --cov-branch --cov-report=xml
+          uv run pytest tests/ -v -m "live" --tb=short --cov --cov-branch --cov-report=xml
+          mv .coverage .coverage.live
         else
           echo "Skipping live credential tests - credentials not configured"
           echo "no coverage" > .coverage.live

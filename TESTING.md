@@ -99,6 +99,16 @@ Command line options take precedence over environment variables.
 
 Once a run succeeds, the tokens are stored in your OS keyring (service `msgraph-token-<tenant_id>`, user `<client_id>`) and refreshed automatically on later runs, so `--auth-code` / `MSGRAPHFS_AUTH_CODE` can be dropped afterwards unless the refresh token itself expires or is revoked.
 
+#### 5. Speed up the live tests
+
+The live tests spend most of their time waiting for the API. Run them in parallel with `pytest-xdist` (installed with the `test` extra):
+
+```bash
+pytest -m "live" -n 4
+```
+
+Each test works in its own temporary folder, so they can safely run at the same time. If a login is needed, a single worker opens the browser and the others wait for it. Avoid a much higher number of workers: Microsoft Graph would throttle the requests.
+
 ### Running All Tests
 
 To run both basic and live tests (if credentials are available):
@@ -112,10 +122,14 @@ pytest tests/
 - `tests/test_oauth2.py` - OAuth2 authentication tests (no credentials required)
 - `tests/test_fsspec_integration.py` - fsspec integration tests (no credentials required)
 - `tests/test_url_parsing.py` - URL parsing tests (no credentials required)
-- `tests/test_read.py` - File reading tests (credentials required via fixtures)
-- `tests/test_write.py` - File writing tests (credentials required via fixtures)
+- `tests/test_read.py` - File reading tests (marked with `@pytest.mark.live`)
+- `tests/test_write.py` - File writing tests (marked with `@pytest.mark.live`)
 - `tests/test_live_url_features.py` - Live URL feature tests (marked with `@pytest.mark.live`)
 - `tests/conftest.py` - Shared fixtures and CLI options (`--client-id`, `--client-secret`, `--tenant-id`, `--site-name`, `--drive-id`, `--auth-code`, `--auth-redirect-uri`)
+
+### Sync and async tests
+
+The sync filesystem methods run the same coroutines as the async ones, so an operation is only tested through the sync API; `test_async_operations` checks that the coroutines also work when awaited directly. The files returned by `open` and `open_async` are distinct classes: test their behavior for both.
 
 ## Continuous Integration
 

@@ -147,15 +147,23 @@ class RetryPolicy:
         return random.uniform(0, max(THROTTLING_JITTER_MIN, delay * THROTTLING_JITTER))
 
     async def wait_if_throttled(self):
-        """Wait until the throttling of the application is over."""
-        until = _THROTTLED_UNTIL.get(self.throttling_key)
-        if until is None:
-            return
-        remaining = min(until - time.monotonic(), self.max_retry_wait)
-        if remaining > 0:
+        """Wait until the throttling of the application is over.
+
+        The throttling may be extended by another request meanwhile: wait
+        again in this case, otherwise this request would be throttled too.
+        """
+        waited_until = None
+        while True:
+            until = _THROTTLED_UNTIL.get(self.throttling_key)
+            if until is None or until == waited_until:
+                return
+            remaining = min(until - time.monotonic(), self.max_retry_wait)
+            if remaining <= 0:
+                return
             remaining += self.throttling_jitter(remaining)
             _logger.debug("Throttled by Microsoft Graph, waiting %.1fs", remaining)
             await _sleep(remaining)
+            waited_until = until
 
     def register_throttling(self, delay: float):
         """Make all the requests of the application wait for ``delay`` seconds."""

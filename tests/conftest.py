@@ -18,6 +18,7 @@ import keyring
 import pytest
 import pytest_asyncio
 import requests
+from filelock import FileLock
 from fsspec.implementations.dirfs import DirFileSystem
 
 from msgraphfs import MSGDriveFS
@@ -359,40 +360,46 @@ def _create_fs(request, fs_type, asynchronous=False) -> fsspec.AbstractFileSyste
             "MSGRAPHFS_AUTH_REDIRECT_URI",
             "http://localhost:8069/microsoft_account/authentication",
         )
-        tokens = _get_and_check_tokens(
-            client_id=client_id,
-            client_secret=client_secret,
-            tenant_id=tenant_id,
-        ) or interactive_login(
-            client_id=client_id,
-            client_secret=client_secret,
-            tenant_id=tenant_id,
-            redirect_uri=auth_redirect_uri,
-        )
-        if not tokens and not auth_code:
-            raise Exception(
-                "No valid tokens found in keyring. Please provide an auth code"
-            )
-        if not tokens:
-            tokens = _get_tokens_for_auth_code(
+        # with pytest-xdist, only one worker at a time may refresh the tokens or
+        # ask the user to log in: the next ones find the tokens in the keyring.
+        # The parent of the base temp directory is shared by all the workers.
+        tmp_path_factory = request.getfixturevalue("tmp_path_factory")
+        lock_path = tmp_path_factory.getbasetemp().parent / "msgraphfs-login.lock"
+        with FileLock(lock_path):
+            tokens = _get_and_check_tokens(
                 client_id=client_id,
                 client_secret=client_secret,
-                auth_code=auth_code,
                 tenant_id=tenant_id,
-                auth_redirect_uri=auth_redirect_uri,
-            )
-            _store_tokens_in_keyring(
+            ) or interactive_login(
                 client_id=client_id,
+                client_secret=client_secret,
                 tenant_id=tenant_id,
-                tokens=tokens,
+                redirect_uri=auth_redirect_uri,
             )
-            # Reload tokens from keyring after storing
-            # Since some attributes like expires_at are added
-            # after the initial request
-            tokens = _load_tokens_from_keyring(
-                client_id=client_id,
-                tenant_id=tenant_id,
-            )
+            if not tokens and not auth_code:
+                raise Exception(
+                    "No valid tokens found in keyring. Please provide an auth code"
+                )
+            if not tokens:
+                tokens = _get_tokens_for_auth_code(
+                    client_id=client_id,
+                    client_secret=client_secret,
+                    auth_code=auth_code,
+                    tenant_id=tenant_id,
+                    auth_redirect_uri=auth_redirect_uri,
+                )
+                _store_tokens_in_keyring(
+                    client_id=client_id,
+                    tenant_id=tenant_id,
+                    tokens=tokens,
+                )
+                # Reload tokens from keyring after storing
+                # Since some attributes like expires_at are added
+                # after the initial request
+                tokens = _load_tokens_from_keyring(
+                    client_id=client_id,
+                    tenant_id=tenant_id,
+                )
 
         oauth2_client_params = {
             "scope": " ".join(SCOPES),
@@ -612,15 +619,8 @@ def temp_fs(fs):
         yield MsGraphTempFS(path=temp_dir_name, fs=fs)
 
 
-@pytest_asyncio.fixture(scope="function", params=FS_TYPES, loop_scope="function")
-async def function_afs(request):
-    # we use a fixture to be able to lanch the tests suite with different
-    # filesystems supported by the microsoft graph api
-    yield _create_fs(request, request.param, asynchronous=True)
-
-
-@pytest_asyncio.fixture(scope="function", loop_scope="function")
-async def temp_afs(function_afs):
+@pytest_asyncio.fixture(scope="function", loop_scope="module")
+async def temp_afs(afs):
     """A temporary empty async filesystem.
 
     We use the fsspec dir filesystem to interact with the filesystem to
@@ -628,7 +628,7 @@ async def temp_afs(function_afs):
     as root to avoid polluting the real filesystem and ensure isolation
     between tests.
     """
-    afs = function_afs
+
     async with _a_temp_dir(afs) as temp_dir_name:
         yield MsGraphTempFS(path=temp_dir_name, asynchronous=True, fs=afs)
 
@@ -678,12 +678,12 @@ def temp_nested_fs(fs, test_text_files):
                 sfs.makedirs(root, exist_ok=True)
             with sfs.open(path, "wb") as f:
                 f.write(data)
-            sfs.touch("/emptyfile")
+        sfs.touch("/emptyfile")
         yield sfs
 
 
-@pytest_asyncio.fixture(scope="function", loop_scope="function")
-async def temp_nested_afs(function_afs, test_text_files):
+@pytest_asyncio.fixture(scope="function", loop_scope="module")
+async def temp_nested_afs(afs, test_text_files):
     """A temporary empty async filesystem with nested directories.
 
     We use the fsspec dir filesystem to interact with the filesystem to
@@ -691,8 +691,7 @@ async def temp_nested_afs(function_afs, test_text_files):
     as root to avoid polluting the real filesystem and ensure isolation
     between tests.
     """
-    afs = function_afs
-    # is created within an other loop scope
+
     async with _a_temp_dir(afs) as temp_dir_name:
         sfs = MsGraphTempFS(path=temp_dir_name, asynchronous=True, fs=afs)
         for path, data in test_text_files.items():
@@ -701,5 +700,5 @@ async def temp_nested_afs(function_afs, test_text_files):
                 await sfs._makedirs(root, exist_ok=True)
             async with await sfs._open_async(path, "wb") as stream_file:
                 await stream_file.write(data)
-            await sfs.fs._touch(sfs._join("/emptyfile"))
+        await sfs.fs._touch(sfs._join("/emptyfile"))
         yield sfs
