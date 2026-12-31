@@ -419,6 +419,20 @@ class AbstractMSGraphFS(AsyncFileSystem):
         """
         raise NotImplementedError
 
+    @classmethod
+    def _strip_protocol(cls, path):
+        """Normalize a path to the form of the names returned by info() and ls().
+
+        A path always starts with "/", except the root which is "".
+        fsspec compares the given paths with the returned names (glob,
+        find, DirFileSystem...): both must have the same form.
+        """
+        path = super()._strip_protocol(path)
+        if isinstance(path, list):
+            return path
+        path = path.strip("/")
+        return "/" + path if path else ""
+
     def _get_path(self, drive_item_info: dict) -> str:
         parent_path = drive_item_info["parentReference"].get("path")
         if not parent_path:
@@ -428,7 +442,7 @@ class AbstractMSGraphFS(AsyncFileSystem):
         parent_path = parent_path.split("root:")[1]
         if parent_path and not parent_path.startswith("/"):
             parent_path = "/" + parent_path
-        return (parent_path + "/" + drive_item_info["name"]).lstrip("/")
+        return parent_path + "/" + drive_item_info["name"]
 
     def _drive_item_info_to_fsspec_info(self, drive_item_info: dict) -> dict:
         """Convert a drive item info to a fsspec info dictionary.
